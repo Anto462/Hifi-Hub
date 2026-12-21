@@ -102,6 +102,14 @@ async function init() {
 
   $("#cfg-autoupd").checked = cfg.auto_check_updates !== false;
   $("#cfg-channel").value = cfg.ytdlp_channel || "stable";
+  // Rendimiento y motor (fase 1 del plan audiófilo).
+  $("#cfg-anim").value = cfg.player_animation || "full";
+  $("#cfg-hqresampler").checked = cfg.hq_resampler !== false;
+  $("#cfg-memplay").checked = !!cfg.memory_play;
+  $("#cfg-dyncolors").checked = !!cfg.dynamic_colors;
+  $("#cfg-quietwv").checked = cfg.quiet_webview !== false;
+  DYNAMIC_COLORS = !!cfg.dynamic_colors;
+  escuchaInit(cfg);  // volumen, sonoridad, salida y perfiles (escucha.js)
 
   wireEvents();
   wireSources();
@@ -112,15 +120,120 @@ async function init() {
   wirePlaylists();
   wireContextMenu();
   wirePlayer();
+  applyMotion();     // tras init de la escena (wirePlayer): ya existe NowStage
+  wireSleepTimer();
+  wireLyricsTools();
   wireUpdates();
   wireImport();
   wireLastfm(cfg);
   loadForYou();      // «Para ti» es la vista de arranque
   loadSavedSession(); // la sesión anterior queda preparada en pausa
   renderLib(false);  // la biblioteca se prepara en segundo plano
+  // Si la música ya sonaba (la página se recargó), el backend reenvía qué
+  // suena. Sin reproductor abierto no hace nada.
+  window.pywebview.api.ui_resync();
 
   // Chequeo silencioso al arrancar (solo avisa; instalar requiere un clic).
   if (cfg.auto_check_updates !== false) autoCheckUpdates();
+}
+
+// ============ RENDIMIENTO Y COLOR ============
+// Animación del tocadiscos: la elegida en Ajustes, salvo con el Modo Escucha,
+// que la deja estática (quien lo activa quiere toda la máquina para el audio).
+let DYNAMIC_COLORS = false;
+
+function applyMotion() {
+  const mode = $("#cfg-listening").checked ? "static" : ($("#cfg-anim").value || "full");
+  window.NowStage.setMotion(mode);
+}
+
+// Colores dinámicos: el acento de la vista Reproduciendo sale de la portada. Se
+// sobrescribe --voltage-cyan SOLO dentro de la vista, así el resto de la app
+// conserva el azul de Tanatos.
+async function applyAccent(track) {
+  const view = $("#view-reproduciendo");
+  if (!DYNAMIC_COLORS || !track || !track.cover_path) {
+    view.style.removeProperty("--voltage-cyan");
+    return;
+  }
+  const res = await window.pywebview.api.cover_accent(track.cover_path);
+  if (CURRENT_TRACK !== track) return;          // ya suena otra: no pintar la vieja
+  if (res && res.rgb) view.style.setProperty("--voltage-cyan", `rgb(${res.rgb.join(",")})`);
+  else view.style.removeProperty("--voltage-cyan");
+}
+
+// ============ TEMPORIZADOR PARA DORMIR ============
+let SLEEP_TICK = 0;
+
+function wireSleepTimer() {
+  // El botón de la luna abre un menú con las opciones del <select> oculto; elegir
+  // una lo cambia y dispara su «change», que es quien habla con el backend.
+  const sel = $("#sleep-mode");
+  const menu = $("#sleepmenu");
+  $("#np-sleep").addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (!menu.hidden) return (menu.hidden = true);
+    menu.innerHTML = "";
+    [...sel.options].forEach((o) => {
+      const item = document.createElement("div");
+      item.className = "plmenu-item" + (o.value === sel.value ? " on" : "");
+      item.setAttribute("role", "menuitem");
+      item.textContent = o.textContent;
+      item.addEventListener("click", () => {
+        menu.hidden = true;
+        sel.value = o.value;
+        sel.dispatchEvent(new Event("change"));
+      });
+      menu.appendChild(item);
+    });
+    menu.hidden = false;
+    placeMenu(menu, e.currentTarget);
+  });
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest("#sleepmenu")) menu.hidden = true;
+  });
+  sel.addEventListener("change", async (e) => {
+    const v = e.target.value;
+    const mode = !v ? null : (v === "track" || v === "album" ? v : "time");
+    const st = await window.pywebview.api.player_sleep(mode, mode === "time" ? parseFloat(v) : 0);
+    renderSleep(st);
+  });
+  window.hub.on("player:sleep", renderSleep);
+}
+
+function renderSleep(st) {
+  clearInterval(SLEEP_TICK);
+  SLEEP_TICK = 0;
+  const status = $("#sleep-status");
+  const btn = $("#np-sleep");
+  btn.classList.toggle("on", !!(st && st.mode));
+  if (!st || !st.mode) {
+    $("#sleep-mode").value = "";
+    status.textContent = "";
+    btn.title = "Temporizador para dormir";
+    return;
+  }
+  // El menú marca la opción activa aunque el temporizador se pusiera por otra vía.
+  const sel = $("#sleep-mode");
+  if (st.mode !== "time") sel.value = st.mode;
+  else if (!sel.value || isNaN(+sel.value)) {
+    const mins = (st.remaining || 0) / 60;
+    sel.value = ["15", "30", "45", "60", "90"].find((m) => +m >= mins - 0.5) || "90";
+  }
+  if (st.mode === "time") {
+    // Cuenta atrás local (el backend ya sabe la hora exacta de apagado).
+    const ends = Date.now() + (st.remaining || 0) * 1000;
+    const paint = () => {
+      const left = Math.max(0, Math.round((ends - Date.now()) / 1000));
+      status.textContent = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+      btn.title = `Se pausa en ${status.textContent}`;
+    };
+    paint();
+    SLEEP_TICK = setInterval(paint, 1000);
+  } else {
+    status.textContent = st.mode === "track" ? "fin de pista" : "fin del álbum";
+    btn.title = st.mode === "track" ? "Se pausa al acabar esta pista" : "Se pausa al acabar el álbum";
+  }
 }
 
 // ============ FUENTES DE DESCARGA ============
@@ -377,6 +490,7 @@ function switchView(name) {
   if (name === "parati") loadForYou();
   if (name === "ajustes" && !devicesLoaded) loadDevices();
   if (name === "estudio" && !studioLoaded) initStudio();
+  if (typeof onViewChange === "function") onViewChange(name);   // herramientas.js
 }
 
 function setupTabs() {
@@ -520,8 +634,17 @@ async function saveConfig() {
     apply_replaygain: $("#cfg-gain").checked,
     analyze_bpm_key: $("#cfg-bpm").checked,
     auto_check_updates: $("#cfg-autoupd").checked,
+    player_animation: $("#cfg-anim").value,
+    hq_resampler: $("#cfg-hqresampler").checked,
+    memory_play: $("#cfg-memplay").checked,
+    dynamic_colors: $("#cfg-dyncolors").checked,
+    quiet_webview: $("#cfg-quietwv").checked,
+    ...escuchaConfig(),
   });
   await window.pywebview.api.set_listening_mode($("#cfg-listening").checked);
+  applyMotion();
+  DYNAMIC_COLORS = $("#cfg-dyncolors").checked;
+  applyAccent(CURRENT_TRACK);
   // Ajustes del dispositivo: van por su propia API (aplican al reproductor vivo).
   await window.pywebview.api.set_device_options(
     $("#cfg-keepalive").checked,
@@ -683,6 +806,7 @@ function placeMenu(menu, anchorEl) {
 
 function closeMenus() {
   $("#ctxmenu").hidden = true;
+  $("#sleepmenu").hidden = true;
   const pl = $("#plmenu");
   if (pl) pl.hidden = true;
 }
@@ -696,6 +820,7 @@ function openContextMenu(btn, trackId) {
       if (res.ok) toast("Añadida a la cola");
     }],
     ["Añadir a playlist…", () => openPlaylistMenuFor(btn, trackId)],
+    ...escuchaTrackActions(trackId),   // radio sónica y viaje (escucha.js)
     ["Editar información", () => openEdit(trackId)],
     ["Mostrar en carpeta", () => window.pywebview.api.reveal_in_folder(trackId)],
     ["Cambiar portada…", () => changeCover([trackId])],
@@ -1345,14 +1470,21 @@ function wirePlayer() {
     };
     // Ficha técnica: codec, sample rate, profundidad, bitrate, lossless.
     const specs = [];
-    if (t.codec) specs.push(t.codec.toUpperCase());
-    if (t.sample_rate) specs.push((t.sample_rate / 1000) + " kHz");
+    const isDsd = (t.codec || "").toLowerCase().startsWith("dsd");
+    if (isDsd && t.sample_rate) {
+      // FFmpeg informa DSD a 1/8 de su tasa: 352,8 kHz = DSD64 (2,8 MHz).
+      specs.push(`DSD${Math.round((t.sample_rate * 8) / 44100)}`, ((t.sample_rate * 8) / 1e6).toFixed(1) + " MHz");
+    } else {
+      if (t.codec) specs.push(t.codec.toUpperCase());
+      if (t.sample_rate) specs.push((t.sample_rate / 1000) + " kHz");
+    }
     if (t.bit_depth) specs.push(t.bit_depth + "-bit");
     if (t.bit_rate) specs.push(Math.round(t.bit_rate / 1000) + " kbps");
     specs.push(t.lossless ? "lossless" : "lossy");
     $("#np-specs").textContent = specs.join(" · ");
     const uri = t.cover_path ? await coverUri(t.cover_path) : null;
     window.NowStage.setTrack(t, uri, p.index, paintMeta);
+    applyAccent(t);
     if (fyActive()) renderResume();
     // Barra global + vecinos + resaltado en las listas.
     showMini(t, uri);
@@ -1824,6 +1956,8 @@ const NP_TABS = {
 
 async function selectNpTab(pane) {
   if (!NP_TABS[pane]) return;
+  // herramientas.js: los medidores se apagan al salir de su pestaña.
+  if (NP_TAB !== pane && typeof onNpTabLeave === "function") onNpTabLeave(NP_TAB);
   NP_TAB = pane;
   document.querySelectorAll(".np-tab").forEach((b) =>
     b.setAttribute("aria-selected", String(b.dataset.pane === pane))
@@ -2172,11 +2306,15 @@ function renderSignalPath(sp) {
     : `<span class='np-pill warn'>${escapeHtml(sp.quality)}</span>`;
   // Cada etapa lleva su tipo (lossless, lossy, neutral, adjust, dsp, resample)
   // como clase k-*, que colorea la etiqueta.
+  // Qué falta para el bit-perfect (solo si no lo es), como lista de pendientes.
+  const blockers = sp.blockers && sp.blockers.length
+    ? `<p class='np-sig-miss'><b>Para bit-perfect falta:</b> <span>${sp.blockers.map(escapeHtml).join(" · ")}</span></p>`
+    : "";
   box.innerHTML =
     `<h3>Signal path ${badge}</h3>` +
     sp.stages
       .map((s) => `<p class='k-${escapeHtml(s.kind)}'><b>${escapeHtml(s.stage)}:</b> <span>${escapeHtml(s.detail)}</span></p>`)
-      .join("");
+      .join("") + blockers;
 }
 
 async function loadLyrics() {
@@ -2186,20 +2324,65 @@ async function loadLyrics() {
     return;
   }
   LYRICS = await window.pywebview.api.get_lyrics(CURRENT_TRACK.path);
-  if (!LYRICS.found || !LYRICS.lines.length) {
-    panel.innerHTML = "<div class='hint'>Sin letras en este archivo.</div>";
+  renderLyrics();
+}
+
+// Barra de herramientas + líneas. El desfase solo tiene sentido con letras
+// sincronizadas; importar un .lrc se ofrece siempre (también sin letras).
+function renderLyrics() {
+  const panel = $("#lyrics-panel");
+  const synced = LYRICS && LYRICS.found && LYRICS.synced;
+  const off = (LYRICS && LYRICS.offset) || 0;
+  const tools =
+    "<div class='lyr-tools'>" +
+    (synced
+      ? "<button class='secondary' data-lyr='-0.5' title='La letra aparece antes'>−0,5 s</button>" +
+        `<span class='lyr-off'>desfase ${off > 0 ? "+" : ""}${off.toFixed(1).replace(".", ",")} s</span>` +
+        "<button class='secondary' data-lyr='0.5' title='La letra aparece después'>+0,5 s</button>" +
+        (off ? "<button class='secondary' data-lyr='reset'>Quitar</button>" : "")
+      : "") +
+    "<button class='secondary lyr-import' data-lyr='import' title='Guardar un .lrc junto al archivo de audio'>Importar .lrc…</button>" +
+    "</div>";
+  if (!LYRICS || !LYRICS.found || !LYRICS.lines.length) {
+    panel.innerHTML = tools + "<div class='hint'>Sin letras en este archivo.</div>";
     return;
   }
-  panel.innerHTML = LYRICS.lines
+  panel.innerHTML = tools + LYRICS.lines
     .map((ln, i) => `<div class='lyric-line' id='lyr-${i}'>${escapeHtml(ln.text) || "&nbsp;"}</div>`)
     .join("");
+  if (synced) highlightLyric(LAST_POS || 0);
+}
+
+function wireLyricsTools() {
+  $("#lyrics-panel").addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-lyr]");
+    if (!btn || !CURRENT_TRACK) return;
+    const act = btn.dataset.lyr;
+    const path = CURRENT_TRACK.path;
+    if (act === "import") {
+      const res = await window.pywebview.api.import_lrc(path);
+      if (res.cancelled) return;
+      if (!res.ok) return toast(res.error, true);
+      LYRICS = res;
+      renderLyrics();
+      return toast("Letra guardada junto al archivo (.lrc).");
+    }
+    const cur = (LYRICS && LYRICS.offset) || 0;
+    const next = act === "reset" ? 0 : cur + parseFloat(act);
+    const res = await window.pywebview.api.set_lyrics_offset(path, next);
+    if (!res.ok) return toast(res.error, true);
+    LYRICS.offset = res.offset;
+    renderLyrics();
+  });
 }
 
 function highlightLyric(position) {
   if (!LYRICS || !LYRICS.synced || $("#lyrics-panel").hidden) return;
+  // Desfase positivo = la letra aparece más tarde.
+  const off = LYRICS.offset || 0;
   let idx = -1;
   for (let i = 0; i < LYRICS.lines.length; i++) {
-    if (LYRICS.lines[i].t <= position) idx = i;
+    if (LYRICS.lines[i].t + off <= position) idx = i;
     else break;
   }
   document.querySelectorAll(".lyric-line.on").forEach((el) => el.classList.remove("on"));

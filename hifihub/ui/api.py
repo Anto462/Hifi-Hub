@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 from pathlib import Path
 from typing import Any
@@ -15,8 +16,11 @@ from typing import Any
 from hifihub import profiles, templates
 from hifihub.audio import inspect as audio_inspect
 from hifihub.config import Config
-from hifihub.engine.downloader import Downloader
 from hifihub.ui.events import EventBus
+
+# El motor de descargas (yt-dlp) se importa dentro de los métodos que lo usan:
+# medido, cargarlo al arrancar cuesta ≈220 ms y ≈12 MB que la ventana no
+# necesita para pintarse.
 
 
 class Api:
@@ -33,6 +37,26 @@ class Api:
         # Sesión de reproducción persistente (ver player/session_state.py).
         self._pos = 0.0          # último segundo conocido de la pista en curso
         self._saved_at = 0.0     # monotonic del último guardado periódico
+        # Fase 2: análisis de salud en segundo plano y sesión ABX en curso.
+        self._health_job: threading.Thread | None = None
+        self._health_cancel: threading.Event | None = None
+        self._abx: Any = None
+        # Fase 3: guardado diferido del perfil del dispositivo (un deslizador del
+        # EQ manda decenas de cambios por segundo: se escribe una vez al soltar).
+        self._profile_timer: threading.Timer | None = None
+        # Sesión de escucha abierta (prioridad del audio) y última medida de consumo.
+        self._session_on = False
+        self._session_stats_prev: tuple[float, float] | None = None
+        # Fase 4: radio sónica (análisis en segundo plano, espacio de rasgos y la
+        # cola que se alarga sola) y Discord Rich Presence.
+        self._sonic_job: threading.Thread | None = None
+        self._sonic_cancel: threading.Event | None = None
+        self._sonic_space: Any = None
+        self._radio: dict[str, Any] | None = None
+        self._discord: Any = None
+        # Ripeo de CD en curso (engine/cdrip.py) y búsqueda del offset de la unidad.
+        self._cdrip: Any = None
+        self._cd_offset_job: threading.Thread | None = None
 
     def bind_window(self, window: Any) -> None:
         self._window = window
@@ -80,6 +104,25 @@ class Api:
                 self._controller.set_crossfeed(cfg.crossfeed)
             if cfg.convolution:
                 self._controller.set_convolution(cfg.convolution)
+            self._controller.set_resampler(cfg.hq_resampler)
+            if cfg.memory_play:
+                self._controller.set_memory_play(True)
+            # Fase 3: volumen, sonoridad y salida. El sobremuestreo va tras el
+            # exclusivo: solo se aplica en ese modo.
+            ctrl = self._controller
+            ctrl.set_volume_limit(cfg.volume_max)
+            ctrl.set_volume_ramp(cfg.volume_ramp)
+            if cfg.dac_volume:
+                ctrl.set_dac_volume(True)
+            if cfg.loudness_comp:
+                ctrl.set_loudness(True, cfg.loudness_ref)
+            ctrl.set_dsd_rate(cfg.dsd_pcm_rate)
+            if cfg.upsample_rate:
+                ctrl.set_upsample(cfg.upsample_rate)
+            # El perfil del dispositivo manda sobre los ajustes generales.
+            if cfg.device_profiles:
+                self._apply_device_profile(cfg.audio_device or "auto")
+            self._sync_discord(cfg)
         return self._controller
 
     # --- Sesión de reproducción persistente --------------------------------
@@ -96,6 +139,13 @@ class Api:
             self._track_session(channel, payload)
         except Exception:  # noqa: BLE001 — guardar es un extra: nunca corta el audio
             pass
+        if channel in ("player:track", "player:state"):
+            try:
+                self._presence_update()
+                if channel == "player:track":
+                    self._radio_extend(payload)
+            except Exception:  # noqa: BLE001 — extras: nunca cortan el audio
+                pass
 
     def _track_session(self, channel: str, payload: dict) -> None:
         import time
@@ -231,6 +281,21 @@ class Api:
             "grid_per_page": cfg.grid_per_page,
             "auto_check_updates": cfg.auto_check_updates,
             "ytdlp_channel": cfg.ytdlp_channel,
+            "hq_resampler": cfg.hq_resampler,
+            "memory_play": cfg.memory_play,
+            "player_animation": cfg.player_animation,
+            "dynamic_colors": cfg.dynamic_colors,
+            "quiet_webview": cfg.quiet_webview,
+            "volume_max": cfg.volume_max,
+            "volume_ramp": cfg.volume_ramp,
+            "dac_volume": cfg.dac_volume,
+            "loudness_comp": cfg.loudness_comp,
+            "loudness_ref": cfg.loudness_ref,
+            "upsample_rate": cfg.upsample_rate,
+            "dsd_pcm_rate": cfg.dsd_pcm_rate,
+            "device_profiles": cfg.device_profiles,
+            "discord_presence": cfg.discord_presence,
+            "discord_client_id": cfg.discord_client_id,
         }
 
     def save_config(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -295,7 +360,89 @@ class Api:
         if "ytdlp_channel" in data:
             ch = str(data["ytdlp_channel"] or "stable")
             cfg.ytdlp_channel = ch if ch in ("stable", "nightly") else "stable"
+        # Opciones de la fase de rendimiento/audio. Las del reproductor se aplican
+        # en vivo si ya está abierto (si no, al abrirlo, desde _player()).
+        if "hq_resampler" in data:
+            cfg.hq_resampler = bool(data["hq_resampler"])
+            if self._controller is not None:
+                self._controller.set_resampler(cfg.hq_resampler)
+        if "memory_play" in data:
+            cfg.memory_play = bool(data["memory_play"])
+            if self._controller is not None:
+                self._controller.set_memory_play(cfg.memory_play)
+        if "player_animation" in data:
+            mode = str(data["player_animation"] or "full")
+            cfg.player_animation = mode if mode in ("full", "reduced", "static") else "full"
+        if "dynamic_colors" in data:
+            cfg.dynamic_colors = bool(data["dynamic_colors"])
+        if "quiet_webview" in data:   # se aplica al siguiente arranque
+            cfg.quiet_webview = bool(data["quiet_webview"])
+        # Fase 3: volumen, sonoridad, salida y perfiles por dispositivo.
+        ctrl = self._controller
+        touched = False   # ¿cambió algo que guarda el perfil del dispositivo?
+        if "volume_max" in data:
+            try:
+                cfg.volume_max = max(5.0, min(100.0, float(data["volume_max"])))
+            except (TypeError, ValueError):
+                pass
+            if ctrl is not None:
+                ctrl.set_volume_limit(cfg.volume_max)
+            touched = True
+        if "volume_ramp" in data:
+            cfg.volume_ramp = bool(data["volume_ramp"])
+            if ctrl is not None:
+                ctrl.set_volume_ramp(cfg.volume_ramp)
+        if "dac_volume" in data:
+            cfg.dac_volume = bool(data["dac_volume"])
+            if ctrl is not None:
+                ctrl.set_dac_volume(cfg.dac_volume)
+            touched = True
+        if "loudness_comp" in data or "loudness_ref" in data:
+            if "loudness_comp" in data:
+                cfg.loudness_comp = bool(data["loudness_comp"])
+            try:
+                if "loudness_ref" in data:
+                    cfg.loudness_ref = max(40.0, min(90.0, float(data["loudness_ref"])))
+            except (TypeError, ValueError):
+                pass
+            if ctrl is not None:
+                ctrl.set_loudness(cfg.loudness_comp, cfg.loudness_ref)
+            touched = True
+        if "upsample_rate" in data:
+            try:
+                rate = int(data["upsample_rate"] or 0)
+            except (TypeError, ValueError):
+                rate = 0
+            from hifihub.player.controller import PlaybackController
+            cfg.upsample_rate = rate if rate in PlaybackController.UPSAMPLE_RATES else 0
+            if ctrl is not None:
+                ctrl.set_upsample(cfg.upsample_rate)
+            touched = True
+        if "dsd_pcm_rate" in data:
+            try:
+                rate = int(data["dsd_pcm_rate"] or 0)
+            except (TypeError, ValueError):
+                rate = 0
+            from hifihub.player.controller import PlaybackController
+            cfg.dsd_pcm_rate = rate if rate in PlaybackController.DSD_RATES else 0
+            if ctrl is not None:
+                ctrl.set_dsd_rate(cfg.dsd_pcm_rate)
+        if "device_profiles" in data:
+            enabling = bool(data["device_profiles"]) and not cfg.device_profiles
+            cfg.device_profiles = bool(data["device_profiles"])
+            touched = touched or enabling   # al activarlos, el actual estrena perfil
+        if "wasapi_exclusive" in data:
+            touched = True
+        # Fase 4: Discord Rich Presence (opt-in).
+        if "discord_presence" in data:
+            cfg.discord_presence = bool(data["discord_presence"])
+        if "discord_client_id" in data:
+            cfg.discord_client_id = re.sub(r"\D", "", str(data["discord_client_id"] or ""))[:24]
         cfg.save()
+        if touched:
+            self._touch_profile(now=True)
+        if "discord_presence" in data or "discord_client_id" in data:
+            self._sync_discord(cfg)
         return self.get_config()
 
     # --- Diálogos nativos -------------------------------------------------
@@ -325,6 +472,8 @@ class Api:
     # --- Dry-run ----------------------------------------------------------
 
     def plan_audio(self, url: str, dest: str, template: str = "flat") -> dict[str, Any]:
+        from hifihub.engine.downloader import Downloader
+
         try:
             plan = Downloader().plan_audio(url, Path(dest), template)
         except Exception as e:  # noqa: BLE001 — la UI muestra el mensaje
@@ -523,7 +672,8 @@ class Api:
             return []
         import webview
 
-        exts = "*.flac;*.wav;*.aiff;*.alac;*.m4a;*.mp3;*.opus;*.ogg;*.aac"
+        exts = ("*.flac;*.wav;*.aiff;*.aif;*.alac;*.m4a;*.mp3;*.opus;*.ogg;*.aac;"
+                "*.wv;*.ape;*.tak;*.dsf;*.dff")
         result = self._window.create_file_dialog(
             webview.OPEN_DIALOG, allow_multiple=True,
             file_types=(f"Audio ({exts})", "Todos (*.*)"),
@@ -561,6 +711,216 @@ class Api:
 
         threading.Thread(target=run, daemon=True).start()
         return {"ok": True, "total": len(files)}
+
+    # --- Ripear un CD (engine/cdrip.py + audio/cdrom.py) ----------------------
+
+    def cd_drives(self) -> dict[str, Any]:
+        """Unidades ópticas, si tienen disco y el offset guardado de cada modelo."""
+        from hifihub import paths
+        from hifihub.audio import cdrom
+        from hifihub.engine import cdrip
+
+        drives = cdrom.list_drives()
+        for d in drives:
+            d["offset"] = cdrip.get_offset(d["model"])
+        return {"ok": True, "drives": drives, "engine": paths.cyanrip_exe().exists(),
+                "busy": self._cdrip is not None and self._cdrip.thread.is_alive()}
+
+    def cd_disc(self, letter: str) -> dict[str, Any]:
+        """Lee el TOC del disco: instantáneo y sin red. Las ediciones se piden
+        aparte (cd_lookup) para que una red lenta no deje la pantalla esperando."""
+        from hifihub.audio import cdrom
+        from hifihub.engine import cdrip
+
+        try:
+            toc = cdrom.read_toc(letter)
+        except cdrom.CdError as e:
+            return {"ok": False, "error": str(e)}
+        model = cdrom.drive_model(letter)
+        return {
+            "ok": True, "letter": letter, "model": model, "discid": toc.disc_id(),
+            "duration": round(toc.seconds, 1),
+            "tracks": [{"n": t.number, "time": cdrip.frames_to_time(t.frames), "data": t.is_data}
+                       for t in toc.tracks],
+            "offset": cdrip.get_offset(model), "releases": [], "stub": None,
+        }
+
+    CD_LOOKUP_TIMEOUT = 20.0
+
+    def cd_lookup(self, letter: str) -> dict[str, Any]:
+        """Ediciones de MusicBrainz para el disco (solo se envía su Disc ID y TOC).
+
+        Con tiempo límite: la librería de MusicBrainz no lo tiene y, con la red
+        mal, una consulta puede quedarse colgada mucho rato. Si se pasa, se
+        avisa y el usuario puede escribir los datos a mano.
+        """
+        from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+
+        from hifihub.audio import cdrom
+        from hifihub.engine import cdrip
+
+        try:
+            toc = cdrom.read_toc(letter)
+        except cdrom.CdError as e:
+            return {"ok": False, "error": str(e)}
+        pool = ThreadPoolExecutor(max_workers=1)
+        fut = pool.submit(cdrip.lookup, toc)
+        pool.shutdown(wait=False)
+        try:
+            res = fut.result(timeout=self.CD_LOOKUP_TIMEOUT)
+        except FutureTimeout:
+            return {"ok": True, "releases": [], "stub": None, "offline": True,
+                    "lookup_error": "MusicBrainz no responde. Puedes escribir los datos a mano."}
+        except cdrip.OfflineError as e:
+            # Sin conexión: el ripeo se hace igual de exacto, con los datos a mano,
+            # y queda en «Pendientes» para completarlo después.
+            return {"ok": True, "releases": [], "stub": None, "offline": True, "lookup_error": str(e)}
+        except cdrip.RipError as e:
+            return {"ok": True, "releases": [], "stub": None, "lookup_error": str(e)}
+        return {"ok": True, **{k: v for k, v in res.items() if k != "discid"}}
+
+    def cd_set_offset(self, letter: str, offset: int) -> dict[str, Any]:
+        """Offset escrito a mano (p. ej. el de la lista de AccurateRip para el modelo)."""
+        from hifihub.audio import cdrom
+        from hifihub.engine import cdrip
+
+        try:
+            value = int(offset)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "El offset es un número entero de muestras (p. ej. +6)."}
+        if abs(value) > 3000:
+            return {"ok": False, "error": "Ese offset no es realista (las unidades van de −1200 a +2000)."}
+        cdrip.set_offset(cdrom.drive_model(letter), value, "manual")
+        return {"ok": True, "offset": cdrip.get_offset(cdrom.drive_model(letter))}
+
+    def cd_find_offset(self, letter: str) -> dict[str, Any]:
+        """Busca el offset de la unidad en segundo plano (cdrip:offset al acabar)."""
+        from hifihub.audio import cdrom
+        from hifihub.engine import cdrip
+
+        if self._cd_offset_job is not None and self._cd_offset_job.is_alive():
+            return {"ok": False, "error": "Ya se está buscando el offset."}
+        model = cdrom.drive_model(letter)
+
+        def job() -> None:
+            try:
+                off, conf = cdrip.find_offset(
+                    letter, on_line=lambda ln: self._bus.emit("cdrip:status", {"phase": "offset", "text": ln}))
+                cdrip.set_offset(model, off, "detectado con un disco de AccurateRip", conf)
+                self._bus.emit("cdrip:offset", {"ok": True, "offset": off, "confidence": conf})
+            except Exception as e:  # noqa: BLE001
+                self._bus.emit("cdrip:offset", {"ok": False, "error": str(e)})
+
+        self._cd_offset_job = threading.Thread(target=job, name="hifihub-cdoffset", daemon=True)
+        self._cd_offset_job.start()
+        return {"ok": True}
+
+    def cd_rip_start(self, opts: dict[str, Any]) -> dict[str, Any]:
+        """Ripea el disco a FLAC verificado y lo añade a la biblioteca (cdrip:*)."""
+        from hifihub.audio import cdrom
+        from hifihub.engine import cdrip
+
+        if self._cdrip is not None and self._cdrip.thread.is_alive():
+            return {"ok": False, "error": "Ya hay un CD ripeándose."}
+        letter = str(opts.get("letter") or "")
+        try:
+            toc = cdrom.read_toc(letter)
+        except cdrom.CdError as e:
+            return {"ok": False, "error": str(e)}
+        model = cdrom.drive_model(letter)
+        saved = cdrip.get_offset(model)
+        manual = opts.get("manual") or None
+        if not opts.get("release"):
+            # A mano (o sin conexión): si no se escribió título, uno provisional que
+            # se cambia al completarlo desde «Pendientes».
+            import time as _time
+
+            manual = dict(manual or {})
+            manual["album"] = (manual.get("album") or "").strip() or f"CD sin título {_time.strftime('%Y-%m-%d %H.%M')}"
+            manual["titles"] = [str(t or "").strip() for t in (manual.get("titles") or [])]
+        cfg = Config.load()
+        self._cdrip = cdrip.RipJob(
+            letter, toc, model=model,
+            offset=int(saved["offset"]) if saved else 0,
+            offset_source=saved["source"] if saved else "sin calibrar (0)",
+            dest_dir=Path(opts.get("dest") or cfg.download_dir),
+            release=opts.get("release") or None, manual=manual,
+            eject=bool(opts.get("eject")), on_event=self._bus.emit,
+            db_path=self._library().db_path, replaygain=bool(opts.get("replaygain", True)),
+        )
+        self._cdrip.start()
+        return {"ok": True, "tracks": len(toc.audio)}
+
+    def cd_rip_cancel(self) -> dict[str, Any]:
+        if self._cdrip is not None:
+            self._cdrip.stop()
+        return {"ok": True}
+
+    def rip_pending(self) -> dict[str, Any]:
+        """Ripeos por completar (sin datos, portada o verificación por falta de red)."""
+        from hifihub.engine import cdrip
+
+        return {"ok": True, "items": cdrip.list_pending()}
+
+    def rip_complete_lookup(self, sidecar: str) -> dict[str, Any]:
+        """Ediciones de MusicBrainz para un ripeo ya hecho (por el TOC guardado)."""
+        import json as _json
+        from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+
+        from hifihub.audio.cdrom import Toc
+        from hifihub.engine import cdrip
+
+        try:
+            data = _json.loads(Path(sidecar).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"ok": False, "error": "No se encuentra la ficha de este ripeo."}
+        pool = ThreadPoolExecutor(max_workers=1)
+        fut = pool.submit(cdrip.lookup, Toc.from_dict(data["toc"]))
+        pool.shutdown(wait=False)
+        try:
+            res = fut.result(timeout=self.CD_LOOKUP_TIMEOUT)
+        except FutureTimeout:
+            return {"ok": True, "releases": [], "offline": True, "lookup_error": "MusicBrainz no responde."}
+        except cdrip.OfflineError as e:
+            return {"ok": True, "releases": [], "offline": True, "lookup_error": str(e)}
+        except cdrip.RipError as e:
+            return {"ok": True, "releases": [], "lookup_error": str(e)}
+        return {"ok": True, "releases": res["releases"], "mode": data.get("mode"),
+                "release_id": data.get("release_id")}
+
+    def rip_complete_apply(self, sidecar: str, release: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Completa el ripeo en segundo plano (ripfix:status / ripfix:complete)."""
+        from hifihub.engine import cdrip
+
+        cfg = Config.load()
+        db_path = self._library().db_path
+
+        def job() -> None:
+            try:
+                res = cdrip.complete_rip(Path(sidecar), release or None, Path(cfg.download_dir),
+                                         db_path=db_path, emit=self._bus.emit)
+            except Exception as e:  # noqa: BLE001
+                res = {"ok": False, "error": str(e)}
+            self._bus.emit("ripfix:complete", res)
+
+        threading.Thread(target=job, name="hifihub-ripfix", daemon=True).start()
+        return {"ok": True}
+
+    def cd_open_report(self, path: str) -> dict[str, Any]:
+        """Abre un informe de ripeo (solo los de la carpeta de informes)."""
+        import os
+
+        from hifihub import paths
+
+        p = Path(str(path or ""))
+        try:
+            p.resolve().relative_to((paths.CONFIG_DIR / "cdrip").resolve())
+        except ValueError:
+            return {"ok": False}
+        if not p.exists():
+            return {"ok": False}
+        os.startfile(str(p))  # noqa: S606 — el bloc de notas del usuario
+        return {"ok": True}
 
     # --- Edición y acciones por pista (C3) ---------------------------------
 
@@ -1048,13 +1408,30 @@ class Api:
 
     def player_set_device(self, device: str) -> dict[str, Any]:
         cfg = Config.load()
+        # Lo pendiente del perfil es del dispositivo que se deja: se guarda ya.
+        self._flush_profile()
         cfg.audio_device = device or "auto"
         cfg.save()
         self._player().set_audio_device(cfg.audio_device)
-        return {"ok": True}
+        profile = None
+        if cfg.device_profiles:
+            profile = self._apply_device_profile(cfg.audio_device)
+        return {"ok": True, "profile": profile}
 
     def player_queue(self) -> dict[str, Any]:
         return self._player().get_queue()
+
+    def preview_stream(self, text: str) -> dict[str, Any]:
+        """Escuchar antes de descargar: busca el audio en YouTube y lo reproduce
+        sin guardar nada en disco (ni en la biblioteca)."""
+        from hifihub.engine.sources import SourceError, youtube
+
+        try:
+            info = youtube.stream_info(text)
+        except SourceError as e:
+            return {"ok": False, "error": str(e)}
+        self._player().play_stream(info)
+        return {"ok": True, "title": info["title"], "artist": info.get("artist")}
 
     def player_play_file(self, path: str) -> dict[str, Any]:
         self._player().play_file(path)
@@ -1086,13 +1463,17 @@ class Api:
     def set_eq(self, gains: list[float] | None = None, enabled: bool | None = None,
                freqs: list[float] | None = None) -> dict[str, Any]:
         try:
-            return self._player().set_eq(gains, enabled, freqs)
+            state = self._player().set_eq(gains, enabled, freqs)
         except ValueError as e:
             return {"error": str(e)}
+        self._touch_profile()
+        return state
 
     def reset_eq_freqs(self) -> dict[str, Any]:
         """Devuelve las frecuencias centrales a las ISO por defecto."""
-        return self._player().set_eq(freqs=[])      # lista vacía = restaurar ISO
+        state = self._player().set_eq(freqs=[])     # lista vacía = restaurar ISO
+        self._touch_profile()
+        return state
 
     def set_eq_solo(self, band: int | None) -> dict[str, Any]:
         """Aísla una banda para afinarla de oído (None = quitar el aislamiento)."""
@@ -1122,6 +1503,7 @@ class Api:
         except PresetError as e:
             return {"ok": False, "error": str(e)}
         state = self._player().set_eq(data["gains"], True, data.get("freqs"))
+        self._touch_profile()
         return {**state, "why": data.get("why", "")}
 
     def delete_eq_preset(self, name: str) -> dict[str, Any]:
@@ -1172,6 +1554,7 @@ class Api:
         cfg.headphone_correction = name or ""
         cfg.save()
         self._player().set_headphone(name or None)
+        self._touch_profile()
         return {"headphone": cfg.headphone_correction}
 
     def import_headphone(self) -> dict[str, Any]:
@@ -1220,7 +1603,9 @@ class Api:
         cfg = Config.load()
         cfg.convolution = name or ""
         cfg.save()
-        return self._player().set_convolution(cfg.convolution or None)
+        res = self._player().set_convolution(cfg.convolution or None)
+        self._touch_profile()
+        return res
 
     def import_impulse(self) -> dict[str, Any]:
         """Diálogo nativo para importar un .wav de respuesta al impulso (REW…)."""
@@ -1260,23 +1645,82 @@ class Api:
             cfg.crossfeed = 0.0
         cfg.save()
         self._player().set_crossfeed(cfg.crossfeed)
+        self._touch_profile()
         return {"crossfeed": cfg.crossfeed}
 
     def get_lyrics(self, path: str) -> dict[str, Any]:
-        from hifihub.metadata.lyrics import parse_lrc, read_lyrics
+        from hifihub.metadata.lyrics import get_offset, parse_lrc, read_best_lyrics
 
         try:
-            text = read_lyrics(path)
+            text = read_best_lyrics(path)
         except Exception:  # noqa: BLE001
             text = None
+        offset = get_offset(path)
         if not text:
-            return {"found": False, "synced": False, "lines": []}
-        return {"found": True, **parse_lrc(text)}
+            return {"found": False, "synced": False, "lines": [], "offset": offset}
+        # Algunos etiquetadores guardan la letra con los saltos ESCAPADOS (la
+        # secuencia «\n» como texto): visto en la biblioteca real. Si hay más
+        # escapados que saltos de verdad, se convierten.
+        if text.count("\\n") > text.count("\n"):
+            text = text.replace("\\r\\n", "\n").replace("\\n", "\n")
+        return {"found": True, **parse_lrc(text), "offset": offset}
+
+    def set_lyrics_offset(self, path: str, seconds: float) -> dict[str, Any]:
+        """Desfase manual de la letra de una pista (no toca audio ni .lrc)."""
+        from hifihub.metadata.lyrics import set_offset
+
+        try:
+            return {"ok": True, "offset": set_offset(path, seconds)}
+        except (TypeError, ValueError, OSError) as e:
+            return {"ok": False, "error": str(e)}
+
+    def import_lrc(self, path: str) -> dict[str, Any]:
+        """Elige un .lrc y lo deja junto al audio como letra de esa pista."""
+        if self._window is None:
+            return {"ok": False, "error": "Ventana no disponible."}
+        import webview
+
+        from hifihub.metadata.lyrics import import_lrc
+
+        result = self._window.create_file_dialog(
+            webview.OPEN_DIALOG, file_types=("Letras LRC (*.lrc;*.txt)", "Todos (*.*)"))
+        if not result:
+            return {"ok": False, "cancelled": True}
+        src = result[0] if isinstance(result, (list, tuple)) else str(result)
+        try:
+            dst = import_lrc(path, src)
+        except OSError as e:
+            return {"ok": False, "error": f"No se pudo guardar la letra: {e}"}
+        return {"ok": True, "sidecar": str(dst), **self.get_lyrics(path)}
+
+    def cover_accent(self, cover_path: str | None) -> dict[str, Any]:
+        """Color dominante de una portada (para los colores dinámicos)."""
+        from hifihub.metadata.palette import dominant_color
+
+        rgb = dominant_color(cover_path) if cover_path else None
+        return {"rgb": list(rgb) if rgb else None}
+
+    # --- Temporizador para dormir -------------------------------------------
+
+    def player_sleep(self, mode: str | None, minutes: float = 0.0) -> dict[str, Any]:
+        """mode: "time" (+ minutos), "track", "album" o None para quitarlo."""
+        try:
+            minutes = float(minutes or 0)
+        except (TypeError, ValueError):
+            minutes = 0.0
+        return self._player().set_sleep_timer(mode or None, minutes)
+
+    def player_sleep_state(self) -> dict[str, Any]:
+        if self._controller is None:
+            return {"mode": None, "remaining": None, "album": None}
+        return self._controller.sleep_state()
 
     def spectrogram(self, path: str) -> dict[str, Any]:
         from hifihub.audio.spectrum import SpectrumError, spectrogram_png
 
         import base64
+        if "://" in (path or ""):           # un stream: habría que bajarlo entero
+            return {"ok": False, "error": "El espectro solo se calcula con archivos de la biblioteca."}
         try:
             png = spectrogram_png(path)
         except SpectrumError as e:
@@ -1286,6 +1730,8 @@ class Api:
     def spectral_check(self, path: str) -> dict[str, Any]:
         from hifihub.audio.spectrum import SpectrumError, analyze
 
+        if "://" in (path or ""):
+            return {"ok": False, "error": "Solo con archivos de la biblioteca."}
         try:
             a = analyze(path)
         except SpectrumError as e:
@@ -1295,6 +1741,595 @@ class Api:
             "nyquist_khz": a.nyquist_hz / 1000, "ratio": a.ratio,
             "suspicious": a.suspicious, "verdict": a.verdict,
         }
+
+    # --- Salud de la biblioteca (library/health.py) -------------------------
+    # El análisis corre en su propio hilo y con su PROPIA conexión a la base:
+    # con WAL, leer y escribir desde dos conexiones no se bloquea, y así no se
+    # mezclan sus transacciones con las de la interfaz.
+
+    def health_summary(self) -> dict[str, Any]:
+        from hifihub.library import health
+
+        return health.summary(self._library())
+
+    def health_start(self, force: bool = False) -> dict[str, Any]:
+        from hifihub.library import health
+        from hifihub.library.db import Library
+
+        if getattr(self, "_health_job", None) is not None and self._health_job.is_alive():
+            return {"ok": False, "error": "El análisis ya está en marcha."}
+        self._health_cancel = threading.Event()
+        db_path = self._library().db_path
+
+        def job() -> None:
+            lib = Library(db_path)
+            try:
+                health.run(lib, self._bus.emit, force=bool(force), cancel=self._health_cancel)
+            except Exception as e:  # noqa: BLE001
+                self._bus.emit("health:complete", {"error": str(e)})
+            finally:
+                lib.close()
+
+        self._health_job = threading.Thread(target=job, name="hifihub-health", daemon=True)
+        self._health_job.start()
+        return {"ok": True, "pending": len(health.pending(self._library(), bool(force)))}
+
+    def health_cancel(self) -> dict[str, Any]:
+        if getattr(self, "_health_cancel", None) is not None:
+            self._health_cancel.set()
+        return {"ok": True}
+
+    def track_health(self, track_id: int) -> dict[str, Any] | None:
+        from hifihub.library import health
+
+        return health.track_health(self._library(), int(track_id))
+
+    # --- Forma de onda y medidores ---------------------------------------
+
+    def get_waveform(self, path: str) -> dict[str, Any]:
+        """Forma de onda precalculada (se cachea; la primera vez ~0,2–0,5 s)."""
+        import subprocess
+
+        from hifihub.audio import waveform
+
+        if "://" in (path or ""):           # un stream: no se descarga para dibujarlo
+            return {"ok": False, "error": "stream"}
+        try:
+            return {"ok": True, **waveform.get(path)}
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            return {"ok": False, "error": str(e)}
+
+    def player_meters(self, enabled: bool) -> dict[str, Any]:
+        return self._player().set_meters(bool(enabled))
+
+    def player_meters_reset(self) -> dict[str, Any]:
+        return self._player().reset_meters()
+
+    # --- ABX (player/abx.py) ------------------------------------------------
+
+    def abx_choose_file(self) -> str | None:
+        if self._window is None:
+            return None
+        import webview
+
+        result = self._window.create_file_dialog(
+            webview.OPEN_DIALOG, file_types=("Audio (*.*)",))
+        if not result:
+            return None
+        return result[0] if isinstance(result, (list, tuple)) else str(result)
+
+    def abx_start(self, mode: str, path_b: str | None = None, trials: int = 10) -> dict[str, Any]:
+        """Prepara (mide niveles, alinea) y arranca una sesión ABX a ciegas."""
+        from hifihub.player.abx import ABXError, ABXSession
+
+        self.abx_cancel()
+        try:
+            session = ABXSession(self._player(), mode, trials=trials, path_b=path_b)
+            session.prepare()
+            self._abx = session
+            return {"ok": True, **session.begin()}
+        except ABXError as e:
+            return {"ok": False, "error": str(e)}
+
+    def abx_versions(self, track_a: int, track_b: int, trials: int = 10) -> dict[str, Any]:
+        """ABX entre dos versiones de la biblioteca: suena A y B se compara."""
+        lib = self._library()
+        a, b = lib.get_track(int(track_a)), lib.get_track(int(track_b))
+        if a is None or b is None:
+            return {"ok": False, "error": "No se encontraron las dos versiones."}
+        self.abx_cancel()
+        self._player().play_tracks([a])
+        import time
+        time.sleep(0.6)   # que mpv abra A antes de añadirle la pista B
+        return self.abx_start("files", b["path"], trials)
+
+    def abx_select(self, which: str) -> dict[str, Any]:
+        from hifihub.player.abx import ABXError
+
+        try:
+            return {"ok": True, **self._abx_session().select(which)}
+        except ABXError as e:
+            return {"ok": False, "error": str(e)}
+
+    def abx_answer(self, guess: str) -> dict[str, Any]:
+        from hifihub.player.abx import ABXError
+
+        try:
+            res = self._abx_session().answer(guess)
+        except ABXError as e:
+            return {"ok": False, "error": str(e)}
+        if res.get("done"):
+            self._abx = None
+        return {"ok": True, **res}
+
+    def abx_cancel(self) -> dict[str, Any]:
+        session = getattr(self, "_abx", None)
+        if session is not None:
+            session.close()
+        self._abx = None
+        return {"ok": True}
+
+    def _abx_session(self):
+        from hifihub.player.abx import ABXError
+
+        session = getattr(self, "_abx", None)
+        if session is None or not session.active:
+            raise ABXError("No hay una sesión ABX en curso.")
+        return session
+
+    # --- Fase 3: volumen, perfiles por dispositivo y sesión de escucha ---------
+
+    def volume_state(self) -> dict[str, Any]:
+        """Tope, subida gradual y volumen en el DAC (sin arrancar libmpv)."""
+        if self._controller is not None:
+            return self._controller.volume_state()
+        cfg = Config.load()
+        return {"volume": None, "max": cfg.volume_max, "ramp": cfg.volume_ramp,
+                "dac": cfg.dac_volume}
+
+    def _device_description(self, name: str) -> str:
+        if name in ("", "auto"):
+            return "Predeterminado del sistema"
+        try:
+            for d in self._player().audio_devices():
+                if d.get("name") == name:
+                    return d.get("description") or name
+        except Exception:  # noqa: BLE001
+            pass
+        return name
+
+    def _apply_device_profile(self, name: str) -> dict[str, Any] | None:
+        """Aplica el perfil del dispositivo `name` (o le crea uno con lo actual).
+
+        Lo aplicado se copia también a la configuración general, para que
+        Ajustes y el siguiente arranque muestren lo mismo que suena.
+        """
+        from hifihub.player import device_profiles
+
+        ctrl = self._player()
+        desc = self._device_description(name)
+        settings = device_profiles.get(name, desc)
+        if settings is None:
+            try:
+                device_profiles.save(name, desc, ctrl.profile_settings())
+            except OSError:
+                pass
+            return {"device": name, "description": desc, "created": True}
+        ctrl.apply_profile(settings)
+        cfg = Config.load()
+        cur = ctrl.profile_settings()
+        cfg.headphone_correction = cur["headphone"]
+        cfg.crossfeed = cur["crossfeed"]
+        cfg.convolution = cur["convolution"]
+        cfg.volume_max = cur["volume_max"]
+        cfg.dac_volume = cur["dac_volume"]
+        cfg.loudness_comp = cur["loudness"]
+        cfg.loudness_ref = cur["loudness_ref"]
+        cfg.upsample_rate = cur["upsample"]
+        cfg.wasapi_exclusive = cur["exclusive"]
+        cfg.save()
+        payload = {"device": name, "description": desc, "created": False}
+        self._bus.emit("player:profile", payload)
+        return payload
+
+    PROFILE_SAVE_DELAY = 1.0
+
+    def _touch_profile(self, now: bool = False) -> None:
+        """Guarda lo actual en el perfil del dispositivo en uso (si están activos).
+
+        Diferido PROFILE_SAVE_DELAY s: arrastrar un deslizador escribe una vez.
+        """
+        if self._controller is None or not Config.load().device_profiles:
+            return
+        if self._profile_timer is not None:
+            self._profile_timer.cancel()
+            self._profile_timer = None
+        if now:
+            self._save_profile()
+            return
+        self._profile_timer = threading.Timer(self.PROFILE_SAVE_DELAY, self._save_profile)
+        self._profile_timer.daemon = True
+        self._profile_timer.start()
+
+    def _flush_profile(self) -> None:
+        if self._profile_timer is not None:
+            self._profile_timer.cancel()
+            self._profile_timer = None
+            self._save_profile()
+
+    def _save_profile(self) -> None:
+        from hifihub.player import device_profiles
+
+        self._profile_timer = None
+        cfg = Config.load()
+        if self._controller is None or not cfg.device_profiles:
+            return
+        name = cfg.audio_device or "auto"
+        try:
+            device_profiles.save(name, self._device_description(name),
+                                 self._controller.profile_settings())
+        except OSError:
+            pass
+
+    def device_profiles_list(self) -> dict[str, Any]:
+        from hifihub.player import device_profiles
+
+        cfg = Config.load()
+        return {"enabled": cfg.device_profiles, "current": cfg.audio_device or "auto",
+                "profiles": device_profiles.summary()}
+
+    def device_profile_delete(self, name: str) -> dict[str, Any]:
+        from hifihub.player import device_profiles
+
+        return {"ok": device_profiles.delete(str(name))}
+
+    def _session_rows(self, kind: str, ref: Any) -> tuple[list, str]:
+        """Pistas y título de lo que se escucha en la sesión (álbum o playlist)."""
+        lib = self._library()
+        if kind == "playlist":
+            pid = int(ref)
+            name = next((p["name"] for p in self._playlists().list_all() if p["id"] == pid),
+                        "Playlist")
+            return list(self._playlists().tracks(pid)), name
+        if kind == "smart":
+            from hifihub.library import smart
+
+            sp = smart.get(lib, int(ref))
+            if sp is None:
+                return [], ""
+            return list(smart.evaluate(lib, sp["spec"], seed=sp["id"])), sp["name"]
+        return list(lib.album_tracks(ref)), ref or "Sin álbum"
+
+    def session_data(self, kind: str, ref: Any) -> dict[str, Any]:
+        """Todo lo de la «Sesión de escucha» que se sabe SIN red: pistas, ficha
+        técnica y DR/sonoridad medidos (Biblioteca › Salud)."""
+        from hifihub.library import health
+        from hifihub.player.controller import _row_to_track
+
+        kind = kind if kind in ("album", "playlist", "smart") else "album"
+        rows, title = self._session_rows(kind, ref)
+        if not rows:
+            return {"ok": False, "error": "No hay pistas que escuchar."}
+        lib = self._library()
+        tracks = [_row_to_track(r) for r in rows]
+        artists = {r["album_artist"] or r["artist"] for r in rows} - {None}
+        artist = artists.pop() if len(artists) == 1 else ("Varios artistas" if artists else None)
+        dr, lufs = [], []
+        for t in tracks:
+            h = health.track_health(lib, t["id"]) if t.get("id") else None
+            if h and h.get("dr") is not None:
+                dr.append(h["dr"])
+            if h and h.get("lufs") is not None:
+                lufs.append(h["lufs"])
+        formats = sorted({f"{(t['codec'] or '?').upper()} {t['sample_rate'] / 1000:g} kHz"
+                          + (f" / {t['bit_depth']}-bit" if t.get("bit_depth") else "")
+                          for t in tracks if t.get("sample_rate")})
+        return {
+            "ok": True, "kind": kind, "ref": ref, "title": title, "artist": artist,
+            "tracks": tracks,
+            "cover": next((t["cover_path"] for t in tracks if t.get("cover_path")), None),
+            "duration": sum(t.get("duration") or 0 for t in tracks),
+            "date": next((r["date"] for r in rows if r["date"]), None) if kind == "album" else None,
+            "formats": formats, "lossless": all(t["lossless"] for t in tracks),
+            "dr": round(sum(dr) / len(dr), 1) if dr else None,
+            "lufs": round(sum(lufs) / len(lufs), 1) if lufs else None,
+        }
+
+    def session_credits(self, album: str | None) -> dict[str, Any]:
+        """Créditos de un álbum SIN red: los de las etiquetas y, si ya se
+        consultó, los guardados de MusicBrainz. En una playlist se piden los del
+        álbum de la pista que suena."""
+        from hifihub.metadata import credits
+
+        rows = self._library().album_tracks(album)
+        if not rows:
+            return {"ok": False}
+        artists = {r["album_artist"] or r["artist"] for r in rows} - {None}
+        artist = artists.pop() if len(artists) == 1 else ("Varios artistas" if artists else None)
+        return {"ok": True, "album": album, "artist": artist,
+                "local": credits.local_tags(rows[0]["path"]),
+                "credits": credits.cached(album or "", artist),
+                "date": next((r["date"] for r in rows if r["date"]), None)}
+
+    def album_credits_fetch(self, album: str | None) -> dict[str, Any]:
+        """Consulta MusicBrainz (solo al pulsar el botón) y guarda el resultado."""
+        from hifihub.metadata import credits
+
+        info = self.session_credits(album)
+        if not info.get("ok"):
+            return {"ok": False, "error": "El álbum no tiene pistas."}
+        rows = self._library().album_tracks(album)
+        return credits.fetch(album or "", info["artist"], rows[0]["path"], len(rows))
+
+    def open_musicbrainz(self, url: str) -> dict[str, Any]:
+        """Abre la ficha de MusicBrainz en el navegador del sistema (nunca dentro
+        de la ventana: navegar fuera de la interfaz la perdería). Solo ese dominio."""
+        import webbrowser
+
+        url = str(url or "")
+        if not url.startswith("https://musicbrainz.org/"):
+            return {"ok": False}
+        webbrowser.open(url)
+        return {"ok": True}
+
+    def session_play(self, kind: str, ref: Any, index: int = 0) -> dict[str, Any]:
+        """Empieza la sesión: la colección en su orden (sin aleatorio)."""
+        ctrl = self._player()
+        rows, _title = self._session_rows(kind, ref)
+        if not rows:
+            return {"ok": False, "error": "No hay pistas que escuchar."}
+        if ctrl._shuffle:
+            ctrl.set_shuffle(False)
+            self._bus.emit("player:modes", {"shuffle": False, "repeat": ctrl._repeat,
+                                            "volume": ctrl._volume})
+        ctrl.play_tracks(rows, max(0, min(int(index), len(rows) - 1)))
+        return {"ok": True}
+
+    def session_mode(self, active: bool) -> dict[str, Any]:
+        """Mientras la sesión está abierta, el audio manda: prioridad de CPU para
+        la reproducción y los trabajos de fondo (análisis, lotes) por detrás,
+        aunque el Modo Escucha esté apagado. La interfaz, por su parte, deja de
+        pintar todo lo que no es la sesión (escucha.js)."""
+        self._session_on = bool(active)
+        ctrl = self._controller if not active else self._player()
+        if ctrl is not None:
+            ctrl.set_session(self._session_on)
+        if active:
+            self._session_stats_prev = None
+        return {"ok": True, "active": self._session_on}
+
+    def session_stats(self) -> dict[str, Any]:
+        """Lo que gasta la app ahora (CPU de todos sus procesos y RAM privada).
+
+        Se pide cada pocos segundos con la sesión abierta, para que se vea que
+        la sesión deja la máquina tranquila. CPU = tiempo de CPU consumido desde
+        la consulta anterior, en % de UN núcleo (lo mismo que se midió en el plan).
+        """
+        import time as _time
+
+        import psutil
+
+        me = psutil.Process()
+        cpu_s, priv = 0.0, 0
+        for p in [me] + me.children(recursive=True):
+            try:
+                t = p.cpu_times()
+                cpu_s += t.user + t.system
+                priv += p.memory_info().private
+            except (psutil.Error, AttributeError):
+                pass
+        now = _time.monotonic()
+        prev = getattr(self, "_session_stats_prev", None)
+        self._session_stats_prev = (now, cpu_s)
+        cpu = None
+        if prev and now > prev[0]:
+            cpu = round(max(0.0, (cpu_s - prev[1]) / (now - prev[0]) * 100), 1)
+        return {"cpu": cpu, "ram_mb": round(priv / 2**20)}
+
+    # --- Fase 4: radio sónica, AutoEq por curva y Discord -----------------------
+
+    def sonic_status(self) -> dict[str, Any]:
+        from hifihub.library import sonic
+
+        running = self._sonic_job is not None and self._sonic_job.is_alive()
+        return {**sonic.status(self._library()), "running": running}
+
+    def sonic_start(self) -> dict[str, Any]:
+        """Analiza en segundo plano las pistas que faltan (sonic:progress/complete).
+
+        Usa su PROPIA conexión a la biblioteca: el hilo escribe mientras la
+        interfaz sigue leyendo por la principal.
+        """
+        from hifihub.library import sonic
+        from hifihub.library.db import Library
+
+        if self._sonic_job is not None and self._sonic_job.is_alive():
+            return {"ok": False, "error": "El análisis ya está en marcha."}
+        pending = sonic.status(self._library())["pending"]
+        cancel = threading.Event()
+        db_path = self._library().db_path
+
+        def job() -> None:
+            lib = Library(db_path)
+            try:
+                sonic.run(lib, self._bus.emit, cancel=cancel)
+            except Exception as e:  # noqa: BLE001
+                self._bus.emit("sonic:complete", {"error": str(e)})
+            finally:
+                lib.close()
+                self._sonic_space = None          # hay vectores nuevos: recalcular
+
+        self._sonic_cancel = cancel
+        self._sonic_job = threading.Thread(target=job, name="hifihub-sonic", daemon=True)
+        self._sonic_job.start()
+        return {"ok": True, "pending": pending}
+
+    def sonic_cancel(self) -> dict[str, Any]:
+        if self._sonic_cancel is not None:
+            self._sonic_cancel.set()
+        return {"ok": True}
+
+    def _space(self):
+        from hifihub.library import sonic
+
+        if self._sonic_space is None:
+            self._sonic_space = sonic.Space(self._library())
+        return self._sonic_space
+
+    RADIO_BATCH = 10
+
+    def radio_start(self, track_id: int) -> dict[str, Any]:
+        """Radio sónica: la pista elegida y las que más se le parecen. La cola se
+        alarga sola mientras suene (ver _radio_extend)."""
+        from hifihub.library import sonic
+
+        st = sonic.status(self._library())
+        space = self._space()
+        if int(track_id) not in space:
+            return {"ok": False, "need_analysis": True, "pending": st["pending"],
+                    "error": "Para la radio hay que analizar antes cómo suena la biblioteca."}
+        ids = [int(track_id)] + space.similar(int(track_id), self.RADIO_BATCH)
+        rows = [r for r in (self._library().get_track(i) for i in ids) if r is not None]
+        ctrl = self._player()
+        if ctrl._shuffle:
+            ctrl.set_shuffle(False)
+        ctrl.play_tracks(rows, 0)
+        self._radio = {"ids": [r["id"] for r in rows]}
+        return {"ok": True, "count": len(rows), "partial": st["pending"] > 0}
+
+    def _radio_extend(self, payload: dict) -> None:
+        """Si suena la radio y quedan pocas, añade las siguientes parecidas a la
+        que suena. Si el usuario puso otra cosa, la radio se apaga sola."""
+        radio, ctrl = self._radio, self._controller
+        if radio is None or ctrl is None:
+            return
+        queue = [t.get("id") for t in ctrl.get_queue()["queue"]]
+        if queue != radio["ids"]:
+            self._radio = None                    # suena otra cola: ya no es la radio
+            return
+        if payload.get("index", 0) < len(queue) - 3:
+            return
+        cur = (payload.get("track") or {}).get("id")
+
+        def grow() -> None:
+            more = self._space().similar(cur, self.RADIO_BATCH, exclude=set(queue))
+            rows = [r for r in (self._library().get_track(i) for i in more) if r is not None]
+            if rows and self._radio is radio:
+                ctrl.add_to_queue(rows)
+                radio["ids"] = radio["ids"] + [r["id"] for r in rows]
+
+        threading.Thread(target=grow, name="hifihub-radio", daemon=True).start()
+
+    def journey_play(self, from_id: int, to_id: int, steps: int = 8) -> dict[str, Any]:
+        """Viaje de A a B: una cola que va de una pista a otra por pasos parecidos."""
+        space = self._space()
+        if int(from_id) not in space or int(to_id) not in space:
+            from hifihub.library import sonic
+
+            return {"ok": False, "need_analysis": True,
+                    "pending": sonic.status(self._library())["pending"],
+                    "error": "Para el viaje hay que analizar antes cómo suena la biblioteca."}
+        ids = space.journey(int(from_id), int(to_id), max(2, min(30, int(steps))))
+        rows = [r for r in (self._library().get_track(i) for i in ids) if r is not None]
+        ctrl = self._player()
+        if ctrl._shuffle:
+            ctrl.set_shuffle(False)
+        self._radio = None
+        ctrl.play_tracks(rows, 0)
+        return {"ok": True, "count": len(rows)}
+
+    def autoeq_choose_measurement(self) -> str | None:
+        """Diálogo para elegir la medición (CSV de AutoEq o exportación de REW)."""
+        if self._window is None:
+            return None
+        import webview
+
+        res = self._window.create_file_dialog(
+            webview.OPEN_DIALOG,
+            file_types=("Medición (*.csv;*.txt)", "Todos (*.*)"))
+        if not res:
+            return None
+        return res[0] if isinstance(res, (list, tuple)) else str(res)
+
+    def autoeq_fit(self, path: str, opts: dict[str, Any] | None = None,
+                   name: str | None = None) -> dict[str, Any]:
+        """Calcula la corrección desde una medición. Con `name`, la guarda como
+        preset de auriculares y la activa."""
+        from hifihub.player import autoeq_fit, headphones
+
+        opts = opts or {}
+        try:
+            res = autoeq_fit.fit_file(
+                path, target_path=opts.get("target") or None,
+                bass_db=float(opts.get("bass", 0)), tilt=float(opts.get("tilt", 0)),
+                max_gain=float(opts.get("max_gain", 6)), n_filters=int(opts.get("filters", 10)))
+        except (OSError, ValueError, KeyError, StopIteration) as e:
+            return {"ok": False, "error": f"No se pudo leer la medición: {e}"}
+        out = {"ok": True, "rms_before": res.rms_before, "rms_after": res.rms_after,
+               "preamp": res.preamp, "filters": len(res.filters),
+               "freqs": res.freqs, "wanted": res.wanted, "got": res.got,
+               "text": autoeq_fit.to_parametric_eq(res)}
+        if name:
+            clean = re.sub(r'[\\/:*?"<>|]', "", str(name)).strip()[:80] or "Mi auricular"
+            headphones.USER_DIR.mkdir(parents=True, exist_ok=True)
+            (headphones.USER_DIR / f"{clean.replace(' ', '_')}.txt").write_text(out["text"], encoding="utf-8")
+            out["name"] = clean
+            self.set_headphone(clean)
+        return out
+
+    def _sync_discord(self, cfg: Config | None = None) -> None:
+        """Arranca o para Discord Rich Presence según la configuración."""
+        from hifihub.scrobble.discord import DEFAULT_CLIENT_ID
+
+        cfg = cfg or Config.load()
+        client_id = cfg.discord_client_id or DEFAULT_CLIENT_ID   # vacío = «HiFi Hub»
+        want = cfg.discord_presence
+        cur = self._discord
+        if cur is not None and (not want or cur.client_id != client_id):
+            cur.close()
+            self._discord = None
+        if want and self._discord is None:
+            from hifihub.scrobble.discord import DiscordPresence
+
+            self._discord = DiscordPresence(client_id)
+            self._presence_update()
+
+    def _presence_update(self) -> None:
+        d, ctrl = self._discord, self._controller
+        if d is None or ctrl is None:
+            return
+        try:
+            pos = float(ctrl._player._mpv.time_pos or 0)
+        except Exception:  # noqa: BLE001
+            pos = 0.0
+        d.update(ctrl.current_track(), ctrl.is_playing(), pos)
+
+    def ui_resync(self) -> dict[str, Any]:
+        """La página se acaba de (re)cargar: se le cuenta qué suena.
+
+        Si la página se recarga con la música sonando (la comprobación de
+        index.html recarga si faltó algún .js/.css), la interfaz vuelve vacía; aquí
+        se reenvía el estado sin efectos secundarios (sin contar escuchas ni
+        reiniciar el scrobble, que sí haría _emit_track)."""
+        ctrl = self._controller
+        if ctrl is None or ctrl.current_track() is None:
+            return {"ok": True, "resynced": False}
+        q = ctrl.get_queue()
+        self._bus.emit("player:modes", {"shuffle": q["shuffle"], "repeat": q["repeat"],
+                                        "volume": q["volume"]})
+        self._bus.emit("player:track", {"track": ctrl.current_track(), "index": q["index"],
+                                        "total": len(q["queue"]), **ctrl.neighbours()})
+        try:
+            m = ctrl._player._mpv
+            self._bus.emit("player:position", {"duration": m.duration or 0})
+            self._bus.emit("player:position", {"position": m.time_pos or 0})
+        except Exception:  # noqa: BLE001
+            pass
+        self._bus.emit("player:state", {"playing": ctrl.is_playing()})
+        self._bus.emit("player:volume", ctrl.volume_state())
+        self._bus.emit("player:signalpath", ctrl.signal_path())
+        self._bus.emit("player:sleep", ctrl.sleep_state())
+        return {"ok": True, "resynced": True}
 
     # --- Estudio-procesado offline-----------------------------------
 
@@ -1554,7 +2589,8 @@ class Api:
 
     def _download_wanted(self, job_id, res, dest, prof, template, job, post,
                          selected, hook, stage) -> None:
-        """Catálogo (playlist/álbum de Spotify): resuelve y baja canción a canción."""
+        """Catálogo (playlist/álbum de Spotify, Deezer o Apple Music): resuelve y
+        baja canción a canción."""
         from hifihub.engine import sources as src
 
         total = len(res.wanted)

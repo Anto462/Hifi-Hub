@@ -33,7 +33,17 @@ window.NowStage = (() => {
   const ART_SIZE = 640;
   // Con el disco girando sin transiciones basta ~30 fps (la cara es casi
   // simétrica); las transiciones van a la tasa completa del monitor.
-  const STEADY_MS = 1000 / 30;
+  // Modos (Ajustes → Animación del tocadiscos):
+  //  - full: 30 fps en régimen estable.
+  //  - reduced: 12 fps; el giro se ve algo escalonado pero cuesta menos de la mitad.
+  //  - static: el disco no gira ni brilla; solo se animan las transiciones breves
+  //    (cambio de pista) y el brazo, que avanza con la pista.
+  // Medido: el giro a 30 fps es el 95 % de la CPU de la app mientras suena. NO
+  // pasarlo a CSS/Web Animations: el compositor anima a la frecuencia del monitor
+  // y resultó peor (23,5 % de CPU y 13,9 % de GPU frente a 13 % y 3,5 %).
+  const STEADY_FPS = { full: 30, reduced: 12, static: 4 };
+  let motion = "full";
+  let STEADY_MS = 1000 / STEADY_FPS.full;
 
   const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
   const T = (ms) => (reduce ? ms * 0.35 : ms);
@@ -336,8 +346,16 @@ window.NowStage = (() => {
   function needsFrames() {
     if (!S.active || document.hidden) return false;
     return tweens.size > 0 || parts.length > 0 || spin.v > 0 || glow > 0.005 ||
-      (S.playing && S.mounted) ||
+      (S.playing && S.mounted && motion !== "static") ||
       (arm.mode === "play" && Math.abs(arm.a - armTarget()) > 0.05);
+  }
+
+  // Cambia el modo de animación (ver STEADY_FPS). Se puede llamar en cualquier
+  // momento: el siguiente fotograma ya usa el nuevo ritmo.
+  function setMotion(mode) {
+    motion = STEADY_FPS[mode] ? mode : "full";
+    STEADY_MS = 1000 / STEADY_FPS[motion];
+    kick();
   }
 
   function kick() {
@@ -366,10 +384,11 @@ window.NowStage = (() => {
       if (p >= 1) { tweens.delete(tw); tw.res(); }
     }
     // Brillo DECORATIVO: un pulso suave mientras suena (el audio no pasa por aquí).
-    const tg = S.playing && S.mounted ? 0.22 + 0.1 * (1 + Math.sin(now / 650)) : 0;
+    const alive = S.playing && S.mounted && motion !== "static";
+    const tg = alive ? 0.22 + 0.1 * (1 + Math.sin(now / 650)) : 0;
     glow += (tg - glow) * Math.min(1, dt * (tg > glow ? 6 : 3));
     if (tg === 0 && glow < 0.005) glow = 0;
-    const target = S.playing && S.mounted ? (reduce ? 60 : RPM) : 0;
+    const target = alive ? (reduce ? 60 : RPM) : 0;
     spin.v += (target - spin.v) * Math.min(1, dt * (target ? 1.8 : 1.2));
     if (!target && spin.v < 2) spin.v = 0;     // a <2°/s ya no se aprecia: parar el bucle
     spin.a = (spin.a + spin.v * dt) % 360;
@@ -508,7 +527,7 @@ window.NowStage = (() => {
       star(rec.x + Math.cos(rad) * R * 0.98, rec.y + Math.sin(rad) * R * 0.98, base * 1.3 * tw, 0.95);
       star(rec.x + Math.cos(rad + Math.PI) * R * 0.6, rec.y + Math.sin(rad + Math.PI) * R * 0.6,
         base * 0.6 * (1.4 - tw), 0.5);
-      if (!reduce && Math.random() < (spin.v / 300) * 0.2) {
+      if (!reduce && motion === "full" && Math.random() < (spin.v / 300) * 0.2) {
         const a = rad + (Math.random() - 0.5) * 1.1, d = 0.4 + Math.random() * 0.56;
         parts.push({ x: rec.x + Math.cos(a) * R * d, y: rec.y + Math.sin(a) * R * d, vx: 0, vy: 0,
           life: 0.25, max: 0.25, s: 1.5 + Math.random() * 2.5 + glow * 3 });
@@ -654,5 +673,5 @@ window.NowStage = (() => {
     ctx.globalCompositeOperation = "source-over";
   }
 
-  return { init, setTrack, setPlaying, setPosition, setActive };
+  return { init, setTrack, setPlaying, setPosition, setActive, setMotion };
 })();

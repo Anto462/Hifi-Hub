@@ -44,6 +44,12 @@ def run(debug: bool = False) -> None:
 
     widen_http_backlog()   # antes de webview.start(): el servidor se crea ahí
 
+    # Sin red de fondo de WebView2 (opción `quiet_webview`): también antes de start().
+    from hifihub.config import Config
+    from hifihub.ui import webview_tuning
+
+    webview_tuning.apply_quiet_network(Config.load().quiet_webview, debug=debug)
+
     bus = EventBus()
     api = Api(bus)
 
@@ -60,6 +66,8 @@ def run(debug: bool = False) -> None:
     api.bind_window(window)
     # Al cerrar: guardar dónde se quedó la reproducción (se retoma al volver).
     window.events.closing += api._shutdown
+    # Minimizada, la interfaz suelta memoria; al restaurarla vuelve a la normal.
+    webview_tuning.wire_memory_saver(window)
 
     icon = _icon_path()
     # En Windows el icono de ventana se hereda del .exe (lo fija el spec de  PyInstaller); en dev/otros GUIs, pywebview lo toma del parámetro icon.

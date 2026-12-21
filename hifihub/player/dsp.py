@@ -68,11 +68,16 @@ class Equalizer:
         """
         if not self.enabled:
             return ""
+        return f"firequalizer=gain_entry='{gain_entry(self.points(solo))}'"
+
+    def points(self, solo: int | None = None) -> list[tuple[float, float]]:
+        """La curva del EQ como puntos (Hz, dB); vacía si está apagado."""
+        if not self.enabled:
+            return []
         gains = list(self.gains)
         if solo is not None and 0 <= solo < len(gains):
             gains = [gains[i] if i == solo else -GAIN_LIMIT for i in range(len(gains))]
-        entries = ";".join(f"entry({f:g},{g:g})" for f, g in zip(self.freqs, gains))
-        return f"firequalizer=gain_entry='{entries}'"
+        return list(zip(self.freqs, gains))
 
     def af_string(self) -> str:
         """Cadena de filtros mpv completa (con envoltura lavfi)."""
@@ -87,3 +92,39 @@ class Equalizer:
             "default_freqs": list(EQ_FREQS),
             "auto_preamp": self.auto_preamp_db,
         }
+
+
+# --- Curvas de ganancia para firequalizer ------------------------------------------
+# El EQ del usuario y la compensación de sonoridad (loudness_iso) comparten UN
+# firequalizer: sumar sus curvas evita una segunda etapa de filtrado.
+
+
+def gain_entry(points: list[tuple[float, float]]) -> str:
+    """Puntos (Hz, dB) en la sintaxis `gain_entry` de firequalizer."""
+    return ";".join(f"entry({f:g},{g:g})" for f, g in points)
+
+
+def interp_db(points: list[tuple[float, float]], freq: float) -> float:
+    """Ganancia de la curva en `freq`, interpolada como firequalizer.
+
+    firequalizer usa por defecto `scale=linlog`: frecuencia lineal y ganancia en
+    dB, y fuera del rango conserva el valor del punto más cercano.
+    """
+    if not points:
+        return 0.0
+    if freq <= points[0][0]:
+        return points[0][1]
+    for (f0, g0), (f1, g1) in zip(points, points[1:]):
+        if freq <= f1:
+            return g0 + (g1 - g0) * (freq - f0) / (f1 - f0) if f1 > f0 else g1
+    return points[-1][1]
+
+
+def merge_points(a: list[tuple[float, float]],
+                 b: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Suma dos curvas. Ambas son lineales a tramos en Hz, así que su suma lo es
+    también con vértices en la unión de los puntos: el resultado es EXACTO."""
+    if not a or not b:
+        return list(a or b)
+    freqs = sorted({f for f, _ in a} | {f for f, _ in b})
+    return [(f, round(interp_db(a, f) + interp_db(b, f), 3)) for f in freqs]

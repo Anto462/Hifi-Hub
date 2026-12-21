@@ -60,6 +60,12 @@ FIELDS: dict[str, dict[str, Any]] = {
     "last_played": {"label": "Última escucha", "type": "date", "expr": "last_played"},
     "added":       {"label": "Añadida a la biblioteca", "type": "date", "expr": "added_at",
                     "ops": ["in_last", "not_in_last"]},
+    # Medidos por la Salud de biblioteca (library/health.py). Una pista sin
+    # analizar da NULL y no cumple ninguna comparación numérica.
+    "dr":          {"label": "Rango dinámico (DR)", "type": "number",
+                    "expr": "(SELECT h.dr FROM track_health h WHERE h.track_id = tracks.id)"},
+    "lufs":        {"label": "Sonoridad", "type": "number", "unit": "LUFS",
+                    "expr": "(SELECT h.lufs FROM track_health h WHERE h.track_id = tracks.id)"},
 }
 
 OPS: dict[str, list[tuple[str, str]]] = {
@@ -83,6 +89,7 @@ ORDERS: list[tuple[str, str]] = [
     ("year_asc", "Año (más antiguas)"),
     ("artist", "Artista"),
     ("title", "Título"),
+    ("dr_desc", "Más dinámicas (DR)"),
 ]
 _ORDER_SQL = {
     "stale": "COALESCE(last_played, 0) ASC, play_count DESC",
@@ -93,6 +100,7 @@ _ORDER_SQL = {
     "year_asc": "CAST(substr(date,1,4) AS INTEGER) ASC",
     "artist": "COALESCE(album_artist, artist) COLLATE NOCASE, album, track_number",
     "title": "title COLLATE NOCASE",
+    "dr_desc": "(SELECT h.dr FROM track_health h WHERE h.track_id = tracks.id) DESC",
 }
 _SHUFFLED = ("daily", "random")
 
@@ -196,6 +204,9 @@ def _prepare(lib: Library) -> None:
     """Tabla propia + función de normalización en la conexión (ambas idempotentes)."""
     if getattr(lib, "_smart_ready", False):
         return
+    from hifihub.library.health import ensure_schema
+
+    ensure_schema(lib)   # los campos DR/LUFS consultan track_health
     lib.conn.executescript(SCHEMA)
     lib.conn.create_function("hh_norm", 1, _norm, deterministic=True)
     lib._smart_ready = True
@@ -232,15 +243,13 @@ _POSITIVE_TEXT = ("contains", "is", "starts")
 def _where(spec: dict[str, Any]) -> tuple[str, list]:
     """WHERE de las reglas.
 
-    Se ajustan las reglas para evitar que se utilizen and en tags que tiene mas sentdo usar or, por ejemplo
-    un Artista contiene X + Artista contiene Y = canciones de X o de Y. Esto permite a la playlist ajustarse a las canciones de ambos artistas y actulizarse
-    , si se unieran con un and como anteriormente pasaba la lista smart buscaria pistas en las cuales participen los dos a la vez.
-    Las negativas por ejemplo «no contiene Hyde» y las numéricas o de fecha siguen con «y».
-    Por ejemplo para excluir ambos valores o acotar un rango Ej: «año > 2000» y «año < 2010».
+    Con «todas», varias reglas de texto POSITIVAS sobre el mismo campo se unen con
+    «or»: «Artista contiene X» + «Artista contiene Y» = canciones de X o de Y, no las que tengan a los dos a la vez.
+    Las negativas («no contiene») y las numéricas o de fecha siguen con «and».
     """
     now = time.time()
     # Clave -> reglas que se unen con OR. Las agrupables comparten la clave de su
-    # campo; el resto usa su índice. El dict conserva el orden, así
+    # campo; el resto usa su índice (único: va sola). El dict conserva el orden, así
     # que cada grupo queda donde apareció su primera regla.
     buckets: dict[str | int, list[tuple[str, list]]] = {}
     for i, rule in enumerate(spec["rules"]):

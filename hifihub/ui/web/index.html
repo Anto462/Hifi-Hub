@@ -10,6 +10,9 @@
   <link rel="stylesheet" href="player.css">
   <link rel="stylesheet" href="parati.css">
   <link rel="stylesheet" href="biblioteca.css">
+  <link rel="stylesheet" href="herramientas.css">
+  <link rel="stylesheet" href="escucha.css">
+  <link rel="stylesheet" href="cdrip.css">
 </head>
 <body>
   <div class="bd" aria-hidden="true">
@@ -67,6 +70,7 @@
           <button role="tab" data-tab="artists" aria-selected="false">Artistas</button>
           <button role="tab" data-tab="songs" aria-selected="false">Canciones</button>
           <button role="tab" data-tab="playlists" aria-selected="false">Playlists</button>
+          <button role="tab" data-tab="health" aria-selected="false">Salud</button>
         </div>
         <label class="lib-search"><i class="ph-bold ph-magnifying-glass"></i>
           <input id="search" type="search" autocomplete="off" aria-label="Buscar"></label>
@@ -148,6 +152,9 @@
     <div id="plmenu" class="plmenu" hidden></div>
     <!-- Menú contextual por pista (⋯) -->
     <div id="ctxmenu" class="plmenu" hidden></div>
+    <!-- Menú del temporizador para dormir (botón de la luna en Reproduciendo). Aquí
+         y no junto al botón: dentro del vidrio, position:fixed no es la ventana. -->
+    <div id="sleepmenu" class="plmenu" role="menu" hidden></div>
 
     <!-- Modal de edición de metadatos -->
     <div id="edit-modal" class="modal" hidden>
@@ -202,7 +209,7 @@
         <div class="sm-match">Canciones que cumplan
           <select id="sm-match" aria-label="Cumplir"><option value="all">todas</option><option value="any">alguna</option></select>
           de estas reglas:</div>
-        <small class="hint sm-hint">Si se aplican varias reglas sobre el mismo campo como artistas
+        <small class="hint sm-hint">Varias reglas de texto sobre el mismo campo (p. ej. varios artistas)
           se combinan con «o».</small>
         <div id="sm-rules" class="sm-rules"></div>
         <button id="btn-sm-add" class="secondary sm-add"><i class="ph-bold ph-plus"></i>Añadir regla</button>
@@ -322,9 +329,14 @@
           <div id="np-slash" class="np-slash" aria-hidden="true"></div>
         </div>
 
-        <div class="np-row">
+        <!-- Posición sobre la FORMA DE ONDA precalculada de la pista (herramientas.js).
+             El range sigue encima, invisible: teclado, arrastre y lectores de pantalla. -->
+        <div class="np-row np-wave-row">
           <span id="np-cur">0:00</span>
-          <input id="np-seek" type="range" min="0" max="100" step="0.1" value="0" aria-label="Posición">
+          <div id="np-wave" class="np-wave no-wave">
+            <canvas id="np-wave-cv" aria-hidden="true"></canvas>
+            <input id="np-seek" type="range" min="0" max="100" step="0.1" value="0" aria-label="Posición">
+          </div>
           <span id="np-dur">0:00</span>
         </div>
 
@@ -347,10 +359,24 @@
           </button>
         </div>
 
-        <div class="np-row">
+        <!-- Volumen y, al final, el temporizador para dormir (pausa con fundido de
+             salida; no vacía la cola). El menú escribe en el <select> oculto. -->
+        <div class="np-row np-vol-row">
           <span>Vol</span>
           <input id="np-volume" type="range" min="0" max="100" value="100" aria-label="Volumen">
           <span id="np-vol-val">100</span>
+          <button id="np-sleep" class="np-sleep-btn" title="Temporizador para dormir" aria-label="Temporizador para dormir"
+                  aria-haspopup="menu"><i class="ph-bold ph-moon"></i><span id="sleep-status"></span></button>
+          <select id="sleep-mode" aria-label="Temporizador para dormir" hidden>
+            <option value="">Desactivado</option>
+            <option value="15">En 15 min</option>
+            <option value="30">En 30 min</option>
+            <option value="45">En 45 min</option>
+            <option value="60">En 1 hora</option>
+            <option value="90">En 1 h 30 min</option>
+            <option value="track">Al acabar la pista</option>
+            <option value="album">Al acabar el álbum</option>
+          </select>
         </div>
 
         <div class="np-level">
@@ -376,6 +402,8 @@
           <button id="btn-eq" class="np-tab" role="tab" data-pane="eq-panel" aria-selected="false">EQ</button>
           <button id="btn-hp" class="np-tab" role="tab" data-pane="hp-panel" aria-selected="false">Auriculares</button>
           <button id="btn-conv" class="np-tab" role="tab" data-pane="conv-panel" aria-selected="false">Convolución</button>
+          <button id="btn-meters" class="np-tab" role="tab" data-pane="meters-panel" aria-selected="false"><i class="ph-bold ph-gauge"></i>Medidores</button>
+          <button id="btn-abx" class="np-tab" role="tab" data-pane="abx-panel" aria-selected="false"><i class="ph-bold ph-scales"></i>ABX</button>
         </div>
 
         <section class="np-glass np-tabpanel" role="tabpanel">
@@ -392,7 +420,7 @@
         <div id="hp-panel" class="np-pane" hidden>
           <div class="field">
             <label for="hp-select">Corrección de auriculares (AutoEq)</label>
-            <div class="row inline">
+            <div class="row inline hp-row">
               <select id="hp-select"><option value="">Ninguna (sin corregir)</option></select>
               <button id="btn-hp-import" class="secondary">Importar…</button>
             </div>
@@ -403,6 +431,29 @@
             <input id="hp-crossfeed" type="range" min="0" max="100" value="0">
             <small class="hint">Reduce la fatiga de las mezclas de estéreo extremo (simula escucha en sala).</small>
           </div>
+          <!-- AutoEq por curva -->
+          <details class="adv aq" id="aq-box">
+            <summary>Calcular la corrección desde una medición</summary>
+            <small class="hint">Elige la medición de tu auricular: el CSV de AutoEq o
+              una exportación de REW. Ajusta de acuerdo a tu equipo y se calculan los filtros, los mismos
+              que luego suenan.</small>
+            <div class="row inline">
+              <button id="aq-pick" class="secondary"><i class="ph-bold ph-file-csv"></i>Elegir medición…</button>
+              <span id="aq-file" class="hint">Sin archivo</span>
+            </div>
+            <div class="aq-grid">
+              <label>Graves <b id="aq-bass-v">+0 dB</b><input id="aq-bass" type="range" min="0" max="10" step="0.5" value="0"></label>
+              <label>Inclinación <b id="aq-tilt-v">0 dB/oct</b><input id="aq-tilt" type="range" min="-1" max="1" step="0.1" value="0"></label>
+              <label>Realce máximo <b id="aq-max-v">+6 dB</b><input id="aq-max" type="range" min="0" max="12" step="1" value="6"></label>
+              <label>Filtros <b id="aq-n-v">10</b><input id="aq-n" type="range" min="5" max="15" step="1" value="10"></label>
+            </div>
+            <canvas id="aq-curve" class="aq-curve" width="720" height="150" aria-label="Corrección buscada y obtenida"></canvas>
+            <div id="aq-res" class="hint"></div>
+            <div class="row inline">
+              <input id="aq-name" type="text" placeholder="Nombre del preset (p. ej. HD 599 + graves)">
+              <button id="aq-save" class="primary" disabled>Guardar y usar</button>
+            </div>
+          </details>
         </div>
 
         <div id="lyrics-panel" class="np-pane lyrics" hidden></div>
@@ -447,6 +498,56 @@
           </div>
           <div id="conv-info" class="hint"></div>
         </div>
+
+        <!-- Medidores en vivo: lo que sale tras el DSP, ReplayGain y volumen. -->
+        <div id="meters-panel" class="np-pane" hidden>
+          <div class="mt">
+            <div class="mt-bars" aria-label="Nivel por canal">
+              <div class="mt-ch"><span class="mt-lbl">L</span>
+                <div class="mt-track"><i id="mt-rms-l" class="mt-rms"></i><i id="mt-pk-l" class="mt-pk"></i><i id="mt-hold-l" class="mt-hold"></i><i class="mt-clipzone"></i></div>
+                <span id="mt-val-l" class="mt-val">−∞</span></div>
+              <div class="mt-ch"><span class="mt-lbl">R</span>
+                <div class="mt-track"><i id="mt-rms-r" class="mt-rms"></i><i id="mt-pk-r" class="mt-pk"></i><i id="mt-hold-r" class="mt-hold"></i><i class="mt-clipzone"></i></div>
+                <span id="mt-val-r" class="mt-val">−∞</span></div>
+              <div class="mt-scale" aria-hidden="true"><span>−60</span><span>−40</span><span>−20</span><span>−10</span><span>−6</span><span>−3</span><span>0</span></div>
+            </div>
+            <div class="mt-read">
+              <div class="mt-big"><span class="mt-k">M</span><b id="mt-m">—</b><small>LUFS</small></div>
+              <div class="mt-big"><span class="mt-k">S</span><b id="mt-s">—</b><small>LUFS</small></div>
+              <div class="mt-big"><span class="mt-k">I</span><b id="mt-i">—</b><small>LUFS</small></div>
+              <div class="mt-big mt-tp"><span class="mt-k">TP</span><b id="mt-tp">—</b><small>dBTP máx.</small></div>
+              <div id="mt-clip" class="mt-clip" hidden><span>CLIP</span></div>
+            </div>
+          </div>
+          <div class="mt-foot">
+            <small id="mt-note" class="hint">Se mide de acuerdo al volumen real de los canales L&amp;R. Recuerda: se recomienda mantener el dBTP máx. en negativo.</small>
+            <button id="mt-reset" class="secondary">Reiniciar máximos</button>
+          </div>
+        </div>
+
+        <!-- ABX a ciegas con nivel igualado (player/abx.py). -->
+        <div id="abx-panel" class="np-pane" hidden>
+          <div id="abx-setup" class="abx-setup">
+            <p class="abx-lead">¿De verdad se oye la diferencia? Entrena tu oido, escucha <b>A</b>, <b>B</b> y <b>X</b> (A o B
+              al azar) y di cuál es X. Los niveles se igualan antes de empezar.</p>
+            <div class="abx-modes" role="radiogroup" aria-label="Qué comparar">
+              <label class="abx-mode"><input type="radio" name="abx-mode" value="files" checked>
+                <span><b>Otro archivo</b><small>Otro máster, otra edición u otro formato de esta pista</small></span></label>
+              <label class="abx-mode"><input type="radio" name="abx-mode" value="dsp">
+                <span><b>DSP sí / no</b><small>La pista tal cual frente a tu EQ, AutoEq o convolución</small></span></label>
+            </div>
+            <div id="abx-file-row" class="row inline">
+              <button id="abx-pick" class="secondary"><i class="ph-bold ph-file-audio"></i>Elegir archivo B…</button>
+              <span id="abx-file" class="hint">Ningún archivo elegido.</span>
+            </div>
+            <div class="row inline">
+              <label for="abx-trials" class="np-lbl">Ensayos</label>
+              <select id="abx-trials"><option>8</option><option selected>10</option><option>12</option><option>16</option></select>
+              <button id="abx-go" class="primary"><i class="ph-bold ph-play"></i>Empezar ABX</button>
+            </div>
+          </div>
+          <div id="abx-run" class="abx-run" hidden></div>
+        </div>
         </section>
       </div>
     </section>
@@ -456,7 +557,7 @@
       <div class="field">
         <label for="url">Enlace o búsqueda</label>
         <input id="url" type="text" placeholder="https://…  ·  o el nombre de una canción">
-        <small class="hint">Acepta YouTube, archive.org (un ítem = concierto/álbum completo), Spotify (solo como catálogo) o texto libre para buscar.</small>
+        <small class="hint">Acepta YouTube, archive.org (un ítem = concierto/álbum completo), Spotify, Deezer y Apple Music (solo como catálogo) o texto libre para buscar.</small>
       </div>
 
       <div class="row">
@@ -543,6 +644,8 @@
 
       <div class="actions">
         <button id="btn-download" class="primary">Descargar</button>
+        <!-- Fase 4: escuchar antes de descargar (escucha.js). -->
+        <button id="btn-listen" class="secondary" title="Reproducir sin descargar (YouTube)"><i class="ph-bold ph-headphones"></i>Escuchar antes</button>
         <button id="btn-preview" class="secondary">Previsualizar</button>
         <button id="btn-batch" class="secondary" title="Procesar un .txt con un enlace por línea">Lote (.txt)…</button>
       </div>
@@ -580,6 +683,12 @@
         <button id="btn-imp-start" class="primary"><i class="ph-bold ph-folder-plus"></i>Importar</button>
       </div>
       <div id="imp-jobs" class="panel"></div>
+
+      <!-- Ripear un CD (cdrip.js): copia exacta a FLAC, verificada con AccurateRip. -->
+      <div class="subtitle cd-title">Ripear un CD</div>
+      <p class="hint">Copia exacta a FLAC: cd-paranoia relee lo dudoso y AccurateRip confirma que tu copia es
+        idéntica a la de miles de personas con el mismo disco. Al terminar se añade a la biblioteca.</p>
+      <div id="cd-box" class="cd"></div>
     </section>
 
     <!-- ============ ESTUDIO ============ -->
@@ -633,12 +742,21 @@
         <label for="cfg-pacing">Pausa entre descargas (segundos)</label>
         <input id="cfg-pacing" type="number" min="0" max="60" step="1">
         <small class="hint">En álbumes/lotes, una pausa de unos segundos entre pistas reduce que YouTube
-          te marque como bot. 0 = sin pausa (más rápido). Prueba 30–60 si te bloquean tras varias descargas.</small>
+          te marque como bot. 0 = sin pausa. Cambialo a 30–60 si te bloquean tras varias descargas.</small>
       </div>
       <div class="field">
         <label for="cfg-device">Dispositivo de salida de audio</label>
         <select id="cfg-device"><option value="auto">auto (default del sistema)</option></select>
       </div>
+      <!-- Cada salida recuerda su sonido. -->
+      <label class="check">
+        <input id="cfg-devprofiles" type="checkbox">
+        Perfiles por dispositivo: cada salida recuerda su EQ, AutoEq, volumen y salida
+      </label>
+      <small class="hint">Guarda por separado el EQ, la corrección de auriculares, el crossfeed, la
+        convolución, el tope de volumen, la sonoridad, el sobremuestreo y el modo exclusivo de cada
+        DAC o auricular, y los aplica al cambiar de salida.</small>
+      <div id="devprof-list" class="devprof-list" hidden></div>
       <label class="check">
         <input id="cfg-enrich" type="checkbox">
         Activar Biblioteca Enriquecida por defecto
@@ -647,35 +765,59 @@
         <input id="cfg-exclusive" type="checkbox">
         WASAPI exclusivo (Toma el dispositivo de audio en exclusiva)
       </label>
-      <!-- Ajustes que SOLO tienen efecto en modo exclusivo: Aparecen con esa casilla. -->
+      <!-- Ajustes que SOLO tienen efecto en modo exclusivo. -->
       <div id="wasapi-opts" class="wasapi-opts" hidden>
         <label class="check">
           <input id="cfg-keepalive" type="checkbox" checked>
-          Mantener el DAC activo entre pistas (evita el «clic» del relé)
+          Mantener el DAC activo entre pistas (Evita el «clic» del relé)
         </label>
         <div class="field">
           <label for="cfg-waitopen">Espera tras abrir el dispositivo (segundos)</label>
           <input id="cfg-waitopen" type="number" min="0" max="5" step="0.1">
-          <small class="hint">Da tiempo al DAC a sincronizar su reloj antes de sonar; evita que se
-            coman los primeros milisegundos de la pista. 0.3 s va bien para casi todo.</small>
+          <small class="hint">Da tiempo al DAC a sincronizar su reloj antes de sonar, Evita que se
+            coman los primeros milisegundos de la pista. 0.3 s es recomendado</small>
+        </div>
+        <div class="field">
+          <label for="cfg-upsample">Sobremuestreo en exclusivo</label>
+          <select id="cfg-upsample">
+            <option value="0">No (bit-perfect posible)</option>
+            <option value="88200">88,2 kHz</option>
+            <option value="96000">96 kHz</option>
+            <option value="176400">176,4 kHz</option>
+            <option value="192000">192 kHz</option>
+            <option value="352800">352,8 kHz</option>
+            <option value="384000">384 kHz</option>
+          </select>
+          <small class="hint">soxr a 33 bits, <strong>fase lineal</strong> y salida de 32 bits. Deja de ser bit-perfect. Si el DAC no admite la frecuencia, Windows elige la más cercana.</small>
+        </div>
+        <div class="field">
+          <label for="cfg-dsd">DSD (DSF/DFF) se reproduce como PCM a</label>
+          <select id="cfg-dsd">
+            <option value="88200">88,2 kHz (recomendado)</option>
+            <option value="176400">176,4 kHz</option>
+            <option value="0">Nativo (352,8 kHz en DSD64)</option>
+          </select>
+          <small class="hint">El DSD lleva mucho ruido ultrasónico por encima de ≈25 kHz. Bajarlo con
+            soxr lo filtra. Sin DoP: este motor convierte el DSD a PCM. Se aplica a las pistas que se
+            carguen tras el cambio.</small>
         </div>
         <label class="check">
           <input id="cfg-limiter" type="checkbox">
-          Limitador de picos al final de la cadena DSP (opcional)
+          Limitador de picos al final de la cadena DSP
         </label>
         <small class="hint">El EQ ya aplica un <strong>preamp automático</strong> que evita el recorte de forma
-          transparente. Este limitador es solo una red de seguridad extra: altera los picos, así que
-          déjalo apagado si buscas máxima fidelidad.</small>
+          transparente. Esta opcion altera los picos, recomiendo
+          déjarlo apagado si buscas máxima fidelidad.</small>
         <details class="adv">
           <summary>¿Por qué no hay ASIO?</summary>
           <small class="hint">
-            Se analizó y se descartó con motivo. <strong>Para reproducción, WASAPI exclusivo ya entrega el
-            stream intacto</strong> con el reloj del DAC: ASIO no añade fidelidad audible ahí — su ventaja
+            <strong>Para reproducción, WASAPI exclusivo ya entrega el
+            stream intacto</strong> con el reloj del DAC ASIO no añade fidelidad audible ahí — su ventaja
             real es la baja latencia al <em>monitorizar</em> mientras grabas, que no es nuestro caso.
             Además, el motor de audio que usa HiFi Hub (libmpv) no incluye salida ASIO, y el SDK de
             Steinberg no se puede redistribuir, así que habría que mantener un segundo motor entero
             —perdiendo el gapless, el ReplayGain y toda la cadena DSP—. Y ASIO4ALL o FlexASIO, por
-            debajo, acaban usando WASAPI igualmente. Preferimos una opción menos que una opción vacía.
+            debajo, acaban usando WASAPI igualmente.
           </small>
         </details>
       </div>
@@ -685,7 +827,79 @@
       </label>
       <small class="hint">Las tareas pesadas (análisis, espectros, lotes, importaciones) siguen
         avanzando, pero ceden el turno al reproductor. Solo se nota bajo carga: en reposo el motor
-        ya consume prácticamente nada.</small>
+        ya consume prácticamente nada. Con el Modo Escucha el tocadiscos se queda quieto.</small>
+
+      <!-- Volumen y escucha. -->
+      <h3 class="subtitle">Volumen y escucha</h3>
+      <div class="field">
+        <label for="cfg-volmax">Tope de volumen <span id="cfg-volmax-val">100 %</span></label>
+        <input id="cfg-volmax" type="range" min="5" max="100" step="1" value="100">
+        <small class="hint">El deslizador no podrá pasar de aquí. Útil con auriculares sensibles o un
+          amplificador potente.</small>
+      </div>
+      <label class="check">
+        <input id="cfg-volramp" type="checkbox">
+        Subida gradual al empezar a sonar (1,5 s desde −30 dB)
+      </label>
+      <label class="check">
+        <input id="cfg-dacvol" type="checkbox">
+        Volumen en el DAC: la app deja el volumen fijo al 100 %
+      </label>
+      <small class="hint">Sin atenuación digital: el nivel se ajusta en el DAC o el amplificador. Es una
+        de las condiciones del bit-perfect. Ignora el tope.</small>
+      <label class="check">
+        <input id="cfg-loudness" type="checkbox">
+        Compensación de sonoridad ISO 226 al escuchar bajo
+      </label>
+      <div class="field">
+        <label for="cfg-loudref">Con el volumen al 100 % escuchas a unos</label>
+        <select id="cfg-loudref">
+          <option value="70">70 fon (tranquilo)</option>
+          <option value="75">75 fon</option>
+          <option value="80">80 fon (nivel de estudio)</option>
+          <option value="85">85 fon (alto)</option>
+          <option value="90">90 fon (muy alto)</option>
+        </select>
+        <small class="hint">El oído pierde graves (y algo de agudos) al bajar el volumen. Esta curva los
+          devuelve según la norma ISO 226 y crece a medida que bajas. Es aproximada: sin micrófono no se
+          puede saber a cuántos dB escuchas de verdad. No actúa con el volumen en el DAC.</small>
+      </div>
+
+      <!-- Rendimiento y motor: opciones medidas en el plan audiófilo (fase 1). -->
+      <div class="field">
+        <label for="cfg-anim">Animación del tocadiscos</label>
+        <select id="cfg-anim">
+          <option value="full">Completa (30 fps)</option>
+          <option value="reduced">Reducida (12 fps)</option>
+          <option value="static">Estática (sin giro)</option>
+        </select>
+        <small class="hint">El giro del disco es casi todo lo que gasta la app mientras suena: medido,
+          16,5 % de un núcleo con la animación completa frente a 0,9 % con el disco quieto. El audio
+          no cambia en ningún caso.</small>
+      </div>
+      <label class="check">
+        <input id="cfg-hqresampler" type="checkbox">
+        Remuestreo de alta calidad (soxr) cuando la salida exige otra frecuencia
+      </label>
+      <small class="hint">En modo compartido Windows trabaja a 48 kHz y es el reproductor quien
+        convierte tus pistas de 44,1 kHz. Con soxr las imágenes espurias de la conversión bajan de
+        −45 dB a −147 dB, por un 0,2 % de CPU. Si no hace falta convertir, no hace nada.</small>
+      <label class="check">
+        <input id="cfg-memplay" type="checkbox">
+        Memory Play: cargar cada pista en RAM al empezar
+      </label>
+      <small class="hint">El disco deja de trabajar durante la escucha, enfocado para discos duros o un
+        NAS. No cambia el sonido. Ocupa en RAM lo que pesa el archivo.</small>
+      <label class="check">
+        <input id="cfg-dyncolors" type="checkbox">
+        Colores de la vista Reproduciendo según la portada
+      </label>
+      <label class="check">
+        <input id="cfg-quietwv" type="checkbox">
+        Interfaz sin conexiones de fondo (se aplica al reiniciar la app)
+      </label>
+      <small class="hint">La interfaz usa WebView2, que por su cuenta conecta con servicios de
+        Microsoft. Esta opción los detiene, la app es local y no los necesita.</small>
       <label class="check">
         <input id="cfg-gain" type="checkbox">
         Volumen Uniforme: tags ReplayGain tras descargar (EBU R128, sin recodificar)
@@ -705,7 +919,9 @@
           HiFi Hub <strong>no descarga audio de Spotify</strong>: Lee un enlace de Spotify para saber
           <em>qué</em> canciones son y bajar el audio de YouTube/archive.org con el
           postprocesado normal. Con tus credenciales (gratis en
-          developer.spotify.com) funcionan también álbumes y playlists.
+          developer.spotify.com) funcionan también álbumes y playlists. Los enlaces de
+          <strong>Deezer</strong> y <strong>Apple Music</strong> (playlists, álbumes y canciones) funcionan
+          sin credenciales, de la misma forma: solo se lee la lista.
         </small>
         <div class="row">
           <div class="field">
@@ -719,11 +935,25 @@
         </div>
       </details>
 
-      <!-- Last.fm: se conecta y desconecta al instante (no depende de «Guardar»). -->
+      <!-- Discord Rich Presence. Se aplica con «Guardar». -->
+      <details class="adv">
+        <summary>Discord: mostrar lo que escuchas (opcional)</summary>
+        <small class="hint">
+          Muestra «Escuchando…» con el título y el artista en tu perfil de Discord, a través del
+          programa de Discord abierto en este equipo.
+        </small>
+        <label class="check"><input id="cfg-discord" type="checkbox"> Mostrar en Discord lo que escucho</label>
+        <div class="field">
+          <label for="cfg-discord-id">Application ID (opcional)</label>
+          <input id="cfg-discord-id" type="text" inputmode="numeric" autocomplete="off" placeholder="Vacío = HiFi Hub">
+        </div>
+      </details>
+
+      <!-- Last.fm: se conecta y desconecta al instante. -->
       <details class="adv" id="lastfm-box">
         <summary>Last.fm: registrar lo que escuchas (opcional)</summary>
         <small class="hint">
-          Es la <strong>única función que envía datos fuera de tu equipo</strong>: el artista, título y álbum
+          Envía <strong>de forma continua</strong> datos fuera de tu equipo: el artista, título y álbum
           de cada canción que escuchas (más de la mitad o 4 minutos) a tu cuenta de Last.fm. Desactivada
           hasta que la conectes. Crea tu app gratis en <strong>last.fm/api/account/create</strong> y pega
           aquí su API key y su secreto.
@@ -812,6 +1042,9 @@
     </div>
   </div>
 
+  <!-- Sesión de escucha: el álbum entero con sus créditos (escucha.js). -->
+  <div id="session" class="ss" hidden role="dialog" aria-modal="true" aria-label="Sesión de escucha"></div>
+
   <div id="toast" class="toast" hidden></div>
 
   <script src="player-stage.js"></script>
@@ -820,6 +1053,10 @@
   <script src="biblioteca.js"></script>
   <script src="seleccion.js"></script>
   <script src="smart.js"></script>
+  <script src="herramientas.js"></script>
+  <script src="salud.js"></script>
+  <script src="escucha.js"></script>
+  <script src="cdrip.js"></script>
   <!-- Si algún .js/.css no llegó a cargar, la app quedaría congelada a medio
        iniciar; se recarga la página. -->
   <script>

@@ -89,6 +89,52 @@ class Config:
     # "Modo Escucha": aplaza tareas pesadas (BPM, espectros, lotes) mientras suena
     # música, para que la CPU no compita con la reproducción.
     listening_mode: bool = False
+    # Remuestreo de alta calidad (soxr) cuando la salida no acepta la frecuencia de
+    # la pista. Medido: en WASAPI compartido el mezclador va a 48 kHz y quien
+    # convierte 44.1 -> 48 es libmpv; su remuestreador por defecto deja imágenes
+    # espurias a -45 dB y soxr a -147 dB. Si no hay conversión, no hace nada.
+    hq_resampler: bool = True
+    # Memory Play: lee la pista entera a RAM al empezar (y prepara la siguiente)
+    # para que el disco no trabaje durante la escucha. No cambia el sonido; sirve
+    # para que discos duros y NAS puedan dormir. Ocupa RAM ≈ tamaño del archivo.
+    memory_play: bool = False
+    # Animación del tocadiscos: "full" (30 fps), "reduced" (12 fps) o "static".
+    # Medido: el giro es casi todo el consumo de la app mientras suena (16,5 % de
+    # un núcleo frente a 0,9 % parado). Con el Modo Escucha se usa "static".
+    player_animation: str = "full"
+    # Colores de la vista Reproduciendo tomados de la portada de la pista.
+    dynamic_colors: bool = False
+    # Corta la red de fondo de WebView2 (servicios de Microsoft que la interfaz
+    # no necesita: la app es local). Medido: sin esto, WebView2 abre conexiones a
+    # Microsoft incluso mientras suena la música.
+    quiet_webview: bool = True
+    # Tope de volumen (5–100 %): protege los oídos y el equipo de un volumen
+    # alto por accidente (p. ej. al cambiar de auriculares sensibles).
+    volume_max: float = 100.0
+    # Subida gradual: al empezar a sonar, el volumen sube en 1,5 s desde −30 dB.
+    volume_ramp: bool = False
+    # «Volumen en el DAC»: volumen fijo al 100 % (sin atenuación digital); el
+    # nivel se ajusta en el DAC o el amplificador. Condición del bit-perfect.
+    dac_volume: bool = False
+    # Compensación de sonoridad ISO 226: realza graves y agudos al bajar el
+    # volumen, como los percibe el oído. `loudness_ref` = fon que se escuchan con
+    # el volumen al 100 % (estimado: sin micrófono no se puede calibrar).
+    loudness_comp: bool = False
+    loudness_ref: float = 80.0
+    # Sobremuestreo fijo en WASAPI exclusivo (Hz; 0 = la frecuencia de cada
+    # pista). soxr a 33 bits, fase lineal. En compartido no se aplica.
+    upsample_rate: int = 0
+    # PCM al que pasar el DSD en exclusivo (Hz; 0 = nativo, 352,8 kHz en DSD64).
+    # Bajarlo con soxr quita el ruido ultrasónico propio del DSD.
+    dsd_pcm_rate: int = 88200
+    # Perfiles por dispositivo: cada salida recuerda su EQ, AutoEq, crossfeed,
+    # convolución, tope de volumen, sonoridad, sobremuestreo y exclusivo.
+    device_profiles: bool = False
+    # Discord Rich Presence: «Escuchando …» en el perfil de Discord. Apagado por
+    # defecto (envía a Discord lo que suena). `discord_client_id` vacío = la
+    # aplicación «HiFi Hub» (scrobble/discord.py); otro ID = el nombre de esa app.
+    discord_presence: bool = False
+    discord_client_id: str = ""
     # "Volumen Uniforme": escribir tags ReplayGain (EBU R128, no destructivo) tras
     # cada descarga. El reproductor los aplica sin recodificar el audio.
     apply_replaygain: bool = True

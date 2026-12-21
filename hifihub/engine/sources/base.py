@@ -23,6 +23,26 @@ from hifihub.engine.multisource import (  # noqa: F401  (reexport intencionado)
 )
 
 
+@dataclass(frozen=True)
+class WantedTrack:
+    """Una canción que el usuario quiere, todavía SIN fuente de audio asignada.
+
+    La devuelven los CATÁLOGOS (Spotify, Deezer, Apple Music): dicen qué
+    canciones son; el audio se busca después en las fuentes de audio. Vive aquí
+    (y no en spotify.py) para que ningún catálogo tenga que importar a otro.
+    """
+    title: str
+    artist: str | None = None
+    album: str | None = None
+    track_number: int | None = None
+    date: str | None = None
+    duration: float | None = None
+
+    @property
+    def query(self) -> str:
+        return " ".join(p for p in (self.artist, self.title) if p).strip()
+
+
 class SourceError(Exception):
     """Fallo propio de una fuente (red, formato inesperado, sin resultados).
 

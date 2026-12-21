@@ -18,9 +18,13 @@ from hifihub.audio import inspect as audio_inspect
 from hifihub.library.db import Library, Track
 from hifihub.metadata import tagger
 
-AUDIO_EXTS = {".opus", ".flac", ".m4a", ".mp3", ".ogg", ".oga", ".alac", ".aac", ".wav"}
+AUDIO_EXTS = {".opus", ".flac", ".m4a", ".mp3", ".ogg", ".oga", ".alac", ".aac", ".wav",
+              # Formatos habituales en colecciones audiófilas. El ffmpeg/libmpv
+              # incluido los decodifica todos (DSD se reproduce como PCM).
+              ".aiff", ".aif", ".aifc", ".wv", ".ape", ".tak", ".dsf", ".dff"}
 COVER_CACHE = paths.CONFIG_DIR / "covers"
 _THUMB_SIZE = 300
+COMMIT_EVERY = 200   # pistas por commit dentro de la transacción del escaneo
 
 
 @dataclass
@@ -43,25 +47,30 @@ def scan(roots: list[Path] | list[str], lib: Library, prune: bool = True) -> Sca
     known = lib.all_paths_mtime()
     seen: set[str] = set()
 
-    for root in roots:
-        root = Path(root)
-        if not root.exists():
-            continue
-        for file in iter_audio_files(root):
-            key = str(file)
-            seen.add(key)
-            try:
-                mtime = file.stat().st_mtime
-                if key in known and known[key] and abs(known[key] - mtime) < 1e-6:
-                    result.skipped += 1
-                    continue
-                track = _build_track(file, mtime)
-                is_new = key not in known
-                lib.upsert_track(track)
-                result.added += is_new
-                result.updated += not is_new
-            except Exception:  # Si hay un archivo corrupto no aborta el escaneo
-                result.errors += 1
+    # Una transacción para todo el escaneo (ver Library.batch), con un commit
+    # cada COMMIT_EVERY pistas para que la biblioteca vaya mostrando progreso.
+    with lib.batch():
+        for root in roots:
+            root = Path(root)
+            if not root.exists():
+                continue
+            for file in iter_audio_files(root):
+                key = str(file)
+                seen.add(key)
+                try:
+                    mtime = file.stat().st_mtime
+                    if key in known and known[key] and abs(known[key] - mtime) < 1e-6:
+                        result.skipped += 1
+                        continue
+                    track = _build_track(file, mtime)
+                    is_new = key not in known
+                    lib.upsert_track(track)
+                    result.added += is_new
+                    result.updated += not is_new
+                    if (result.added + result.updated) % COMMIT_EVERY == 0:
+                        lib.commit()
+                except Exception:  # Si hay un archivo corrupto no aborta el escaneo
+                    result.errors += 1
 
     if prune:
         result.removed = lib.delete_missing(seen)

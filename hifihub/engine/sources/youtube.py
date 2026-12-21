@@ -142,6 +142,48 @@ def find_track(title: str, artist: str = "", duration: float | None = None, *,
     return out
 
 
+# --- Escuchar sin descargar --------------------------------------------------
+
+def stream_info(text: str) -> dict[str, Any]:
+    """URL del mejor audio de un enlace o de una búsqueda, SIN descargar nada.
+
+    Para «escuchar antes de descargar»: libmpv reproduce la URL directamente.
+    Esa URL caduca a las pocas horas y va ligada a las cabeceras con que se pidió
+    (el User-Agent sobre todo), así que se devuelven también para que el
+    reproductor las use.
+    """
+    import yt_dlp
+
+    text = (text or "").strip()
+    if not text:
+        raise SourceError("No hay nada que escuchar.")
+    target = text if text.lower().startswith(("http://", "https://")) else f"ytsearch1:{text}"
+    opts = {**_base_opts(), "format": "bestaudio/best"}
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(target, download=False)
+    except Exception as e:  # noqa: BLE001
+        from hifihub.engine.downloader import humanize_error
+
+        raise SourceError(humanize_error(str(e))) from e
+    if info and info.get("entries"):
+        info = next((e for e in info["entries"] if e), None)
+    if not info or not info.get("url"):
+        raise SourceError("YouTube no devolvió un audio que se pueda escuchar.")
+    return {
+        "url": info["url"],
+        "headers": dict(info.get("http_headers") or {}),
+        "title": info.get("track") or info.get("title") or "?",
+        "artist": info.get("artist") or info.get("uploader") or info.get("channel"),
+        "album": info.get("album"),
+        "duration": info.get("duration"),
+        "codec": info.get("acodec"),
+        "sample_rate": info.get("asr"),
+        "bitrate": info.get("abr"),
+        "page": info.get("webpage_url") or text,
+    }
+
+
 # --- Descarga ----------------------------------------------------------------
 
 def download(url: str, dest: Path, profile, template: str = "flat", *,

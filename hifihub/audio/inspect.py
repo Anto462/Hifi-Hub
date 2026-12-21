@@ -16,8 +16,12 @@ from pathlib import Path
 
 from hifihub import paths
 
-LOSSLESS_CODECS = frozenset({
+LOSSLESS_CODECS = frozenset({ # Lista de codec lossles para la info, igual se verificara si es lossles real esto es solo la etiqueta
     "flac", "alac", "wav", "pcm_s16le", "pcm_s24le", "pcm_s32le", "aiff", "ape", "wavpack",
+    # AIFF llega como PCM big-endian (ffprobe dice pcm_s16be, no "aiff"), WAV
+    # puede ser float, y DSD es 1 bit sin pérdida aunque se reproduzca como PCM.
+    "pcm_s16be", "pcm_s24be", "pcm_s32be", "pcm_f32le", "pcm_f32be", "pcm_f64le",
+    "tak", "dsd_lsbf", "dsd_msbf", "dsd_lsbf_planar", "dsd_msbf_planar",
 })
 
 

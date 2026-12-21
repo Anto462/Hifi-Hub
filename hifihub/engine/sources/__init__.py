@@ -11,8 +11,8 @@ seleccionado en la UI:
   con la regla honesta de `multisource`: no se cambia de fuente por una mejora
   insignificante.
 
-Spotify no es una fuente de audio (DRM); es un CATÁLOGO: resuelve qué canciones
-son y el audio se baja de las fuentes de arriba.
+Spotify, Deezer y Apple Music no son fuentes de audio (DRM); son CATÁLOGOS:
+resuelven qué canciones son y el audio se baja de las fuentes de arriba.
 """
 
 from __future__ import annotations
@@ -23,13 +23,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from hifihub.engine.sources import archive_org, spotify, youtube
+from hifihub.engine.sources import apple_music, archive_org, deezer, spotify, youtube
 from hifihub.engine.sources.base import Candidate, SourceError
 
 __all__ = [
     "AUDIO_SOURCES", "ALL_SOURCES", "DEFAULT_SOURCES", "Candidate", "SourceError",
     "Resolution", "PostProcess", "parse_selection", "source_label", "resolve",
     "resolve_track", "download_candidate", "archive_org", "spotify", "youtube",
+    "deezer", "apple_music",
 ]
 
 # Fuentes que entregan bytes de audio.
@@ -42,6 +43,8 @@ _LABELS = {
     youtube.NAME: youtube.LABEL,
     archive_org.NAME: archive_org.LABEL,
     spotify.NAME: spotify.LABEL,
+    deezer.NAME: deezer.LABEL,
+    apple_music.NAME: apple_music.LABEL,
 }
 
 # Alias tolerantes para lo que pueda llegar de la config o la UI.
@@ -176,6 +179,18 @@ def resolve(text: str, *, selected: str | list[str],
         if len(wanted) == 1:
             return resolve_track(wanted[0], selected=selected, progress=progress)
         return Resolution(kind="tracks", wanted=wanted, origin=spotify.NAME)
+
+    # 1b) Deezer y Apple Music: catálogos públicos, igual que Spotify (sin claves).
+    for catalog in (deezer, apple_music):
+        if catalog.is_url(text):
+            if progress:
+                progress(f"{catalog.LABEL}: leyendo la lista…")
+            _name, wanted = catalog.resolve(text)
+            if not wanted:
+                raise SourceError(f"{catalog.LABEL} no devolvió ninguna canción.")
+            if len(wanted) == 1:
+                return resolve_track(wanted[0], selected=selected, progress=progress)
+            return Resolution(kind="tracks", wanted=wanted, origin=catalog.NAME)
 
     # 2) Enlace directo de archive.org: el enlace explícito manda; se baja ese
     #    ítem completo (un concierto = un álbum).

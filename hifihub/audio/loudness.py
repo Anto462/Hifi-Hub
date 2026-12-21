@@ -36,6 +36,15 @@ class GainResult:
 
 # --- Modo 1: ReplayGain con rsgain (no destructivo) --------------------------
 
+# Formatos que rsgain sabe etiquetar. Medido: si UN archivo de la lista no es
+# válido (p. ej. un DSF), rsgain rechaza la lista ENTERA, así que se filtra
+# antes. DSD, APE y TAK se quedan sin tags ReplayGain.
+RSGAIN_EXTS = frozenset({
+    ".flac", ".opus", ".ogg", ".oga", ".mp3", ".m4a", ".mp4", ".alac", ".aac",
+    ".wav", ".aiff", ".aif", ".aifc", ".wv",
+})
+
+
 def scan_files(
     files: list[Path] | list[str],
     album: bool = False,
@@ -43,11 +52,15 @@ def scan_files(
 ) -> list[GainResult]:
     """Escribe tags ReplayGain 2.0 en `files`. `album=True` añade ganancia de
     álbum calculada sobre el conjunto (para playlists/álbumes completos)."""
-    files = [str(f) for f in files]
+    files = [str(f) for f in files if Path(f).suffix.lower() in RSGAIN_EXTS]
     if not files:
         return []
 
-    cmd = [str(paths.rsgain_exe()), "custom", "-s", "i", "-O"]
+    # -t: el pico que se guarda es el TRUE PEAK, no el de muestra.
+    # mpv usa ese pico para que ReplayGain no recorte (replaygain-clip=no), así que
+    # con -t la protección cubre también los picos que aparecen al reconstruir la
+    # señal. Medido en la biblioteca real: 15 de 20 pistas superan 0 dBTP.
+    cmd = [str(paths.rsgain_exe()), "custom", "-s", "i", "-O", "-t"]
     if album:
         cmd.append("-a")
     if target_lufs is not None:
@@ -96,7 +109,7 @@ def _to_float(value: str | None) -> float | None:
 
 # --- Modo 2: loudnorm two-pass (destructivo, opt-in) --------------------------
 
-# Diccionario de encoders de salida por codec de origen (para re-encodear al mismo formato).
+# Diccionario de encoders de salida por codec de origen (para re-encodear al mismo formato, no lo recomiendo ya que solo maquilla el formato).
 _ENCODERS: dict[str, list[str]] = {
     "flac": ["-c:a", "flac"],
     "opus": ["-c:a", "libopus", "-b:a", "160k"],

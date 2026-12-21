@@ -31,6 +31,13 @@ os.environ["PATH"] = _TOOLS + os.pathsep + os.environ.get("PATH", "")
 
 EventCallback = Callable[[str, Any], None]
 
+# Remuestreador de alta calidad para libswresample (`audio-swresample-o`). Solo
+# actúa cuando mpv tiene que convertir: medido en WASAPI compartido, el
+# mezclador de Windows pide 48 kHz float y es libmpv quien pasa 44.1 -> 48.
+# Por defecto deja imágenes espurias a -45 dB; con soxr a 28 bits, a -147 dB.
+# El dither triangular solo entra si además se reduce la profundidad de bits.
+HQ_RESAMPLER = "resampler=soxr,precision=28,cheby=1,dither_method=triangular"
+
 
 class PlayerError(RuntimeError):
     pass
@@ -50,16 +57,26 @@ class MpvPlayer:
 
         self._on_event = on_event
         self._busy_at = 0.0   # último aviso de "dispositivo ocupado" (antes de crear mpv)
+        self._underrun_at = 0.0   # último corte de audio contado (evita duplicados)
+        # Opciones propias de cada archivo al añadirlo a la lista (p. ej. la
+        # frecuencia a la que pasar un DSD). Lo fija el controller; "" = ninguna.
+        self.file_options: Callable[[str], str] | None = None
         kwargs: dict[str, Any] = dict(
             video=False,
             ytdl=False,
             gapless_audio="yes",
             audio_display="no",
             replaygain=replaygain,
-            # Solo errores: es el único canal por el que libmpv delata un
-            # dispositivo ocupado (ver _on_log). Nivel bajo = casi sin tráfico.
+            # "no" = NO permitir que ReplayGain recorte: mpv limita la ganancia a
+            # 1/pico del tag. Es el valor por defecto de este libmpv (medido con
+            # ao=pcm: 1 muestra marginal frente a 45 con "yes"), pero se fija aquí
+            # para no depender de que el default cambie en otra versión.
+            replaygain_clip="no",
+            # Errores y avisos: los errores delatan un dispositivo ocupado y los
+            # avisos, los cortes de audio (underruns). Ver _on_log. Sigue siendo un
+            # nivel de muy poco tráfico.
             log_handler=self._on_log,
-            loglevel="error",
+            loglevel="warn",
         )
         if ao is not None:  # 'null' en tests headless
             kwargs["ao"] = ao
@@ -74,13 +91,28 @@ class MpvPlayer:
     # abrirlo en bucle y escribe el mismo error varias veces por segundo.
     BUSY_EVERY = 5.0
 
-    def _on_log(self, level: str, component: str, message: str) -> None:
-        """Detecta el dispositivo de audio ocupado por otra app en exclusiva.
+    # Un mismo corte genera varias líneas («underrun detected», «restarting audio
+    # after underrun»…): las que llegan dentro de esta ventana cuentan como una.
+    UNDERRUN_WINDOW = 0.5
 
-        Midiendo con este libmpv con el dispositivo tomado en exclusiva por otro
-        proceso NO hay `end-file` ni salto de pista. mpv se queda reintentando
-        (log: AUDCLNT_E_DEVICE_IN_USE) y el audio no avanza. El log es la única señal.
+    def _on_log(self, level: str, component: str, message: str) -> None:
+        """Detecta el dispositivo ocupado y los cortes de audio.
+
+        Dispositivo ocupado — midiendo con este libmpv con el dispositivo tomado en
+        exclusiva por otro proceso NO hay `end-file` ni salto de pista. mpv se queda
+        reintentando (log: AUDCLNT_E_DEVICE_IN_USE) y el audio no avanza. El log es
+        la única señal.
+
+        Cortes — el DLL incluye el aviso «Audio device underrun detected.»: el
+        búfer de la tarjeta se vació y se oyó un hueco. Se cuentan para que el
+        signal path pueda decir la verdad sobre la sesión.
         """
+        if "underrun" in message.lower():
+            now = time.monotonic()
+            if now - self._underrun_at >= self.UNDERRUN_WINDOW:
+                self._underrun_at = now
+                self._emit("underrun", None)
+            return
         if component != "ao/wasapi" or "DEVICE_IN_USE" not in message:
             return
         now = time.monotonic()
@@ -120,11 +152,20 @@ class MpvPlayer:
         """Carga una lista (reemplazando la actual) y empieza en `start`."""
         if not files:
             return
-        self._mpv.command("loadfile", files[0], "replace")
-        for f in files[1:]:
-            self._mpv.command("loadfile", f, "append")
         if start > 0:
+            # Empezar en medio de la lista: arrancar la primera pista y saltar
+            # después hacía que mpv avisara playlist-pos 0 y luego `start` (medido
+            # 5/5), y la pista 0 sumaba una reproducción que nadie escuchó. Igual
+            # que load_at: se vacía, se añaden todas SIN reproducir y se salta.
+            self._mpv.command("stop")
+            for f in files:
+                self._loadfile(f, "append")
             self._mpv.playlist_pos = start
+            self._mpv.pause = False
+            return
+        self._loadfile(files[0], "replace")
+        for f in files[1:]:
+            self._loadfile(f, "append")
         self._mpv.pause = False
 
     def load_at(self, files: list[str], start: int = 0, position: float = 0.0) -> None:
@@ -140,12 +181,21 @@ class MpvPlayer:
             return
         self._mpv.command("stop")
         for i, f in enumerate(files):
-            if i == start and position > 0:
-                self._mpv.command("loadfile", f, "append", -1, f"start={position:.3f}")
-            else:
-                self._mpv.command("loadfile", f, "append")
+            self._loadfile(f, "append", f"start={position:.3f}" if i == start and position > 0 else "")
         self._mpv.playlist_pos = start
         self._mpv.pause = False
+
+    def _loadfile(self, path: str, mode: str, extra: str = "") -> None:
+        """`loadfile` con las opciones por archivo (las del controller + `extra`).
+
+        Sin opciones se llama como siempre: así el caso normal no cambia en nada.
+        """
+        own = self.file_options(path) if self.file_options else ""
+        opts = ",".join(o for o in (own, extra) if o)
+        if opts:
+            self._mpv.command("loadfile", path, mode, -1, opts)
+        else:
+            self._mpv.command("loadfile", path, mode)
 
     def play_index(self, index: int) -> None:
         self._mpv.playlist_pos = index
@@ -161,7 +211,7 @@ class MpvPlayer:
 
     def append_file(self, path: str) -> None:
         """Añade una pista al final de la lista de mpv sin cortar lo que suena."""
-        self._mpv.command("loadfile", path, "append")
+        self._loadfile(path, "append")
 
     def next(self) -> None:
         try:
@@ -207,6 +257,48 @@ class MpvPlayer:
 
     def set_exclusive(self, enabled: bool) -> None:
         self._mpv["audio-exclusive"] = "yes" if enabled else "no"
+
+    def set_resampler(self, high_quality: bool) -> None:
+        """soxr cuando hay que convertir de frecuencia (ver HQ_RESAMPLER)."""
+        self._mpv["audio-swresample-o"] = HQ_RESAMPLER if high_quality else ""
+
+    def af_command(self, label: str, target: str, command: str, arg: str) -> bool:
+        """Envía un comando a un filtro de la cadena sin reconstruirla.
+
+        `target` es el nombre COMPLETO de la instancia en lavfi («firequalizer@eq»):
+        medido, con solo «eq» mpv responde error. Falla también si no hay ningún
+        archivo sonando (la cadena aún no existe); quien llama decide qué hacer.
+        """
+        try:
+            self._mpv.command("af-command", label, command, arg, target)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    # Margen de la caché en Memory Play: de sobra para una pista hi-res larga
+    # (24/192 de 10 min ≈ 350 MB) sin dejar que crezca sin límite.
+    MEMORY_PLAY_BYTES = "512MiB"
+
+    def set_memory_play(self, enabled: bool) -> None:
+        """Lee la pista entera a RAM al empezar y prepara la siguiente.
+
+        Medido con un FLAC 96/24 de 22 MB: con la caché se leen los 22 MB en
+        2 s y después 0 bytes; sin ella, mpv lee a trozos durante toda la
+        canción. No cambia el sonido: deja dormir al disco (HDD, NAS).
+        """
+        m = self._mpv
+        if enabled:
+            m["cache"] = "yes"
+            m["demuxer-max-bytes"] = self.MEMORY_PLAY_BYTES
+            m["demuxer-readahead-secs"] = 3600
+            m["cache-secs"] = 3600
+            m["prefetch-playlist"] = "yes"
+        else:   # los valores por defecto de mpv
+            m["cache"] = "auto"
+            m["demuxer-max-bytes"] = "150MiB"
+            m["demuxer-readahead-secs"] = 1
+            m["cache-secs"] = 3600
+            m["prefetch-playlist"] = "no"
 
     def set_device_keepalive(self, enabled: bool, wait_open: float = 0.0) -> None:
         """

@@ -39,6 +39,11 @@ def rsgain_exe() -> Path:
     return TOOLS_DIR / "rsgain.exe"
 
 
+def cyanrip_exe() -> Path:
+    """Ripeador de CD (cyanrip: cd-paranoia + AccurateRip). Ver engine/cdrip.py."""
+    return TOOLS_DIR / "cyanrip.exe"
+
+
 def fpcalc_exe() -> Path:
     """Chromaprint: genera la huella acústica para AcoustID."""
     return TOOLS_DIR / "fpcalc.exe"

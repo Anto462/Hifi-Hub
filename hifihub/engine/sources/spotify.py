@@ -28,10 +28,9 @@ from __future__ import annotations
 
 import base64
 import re
-from dataclasses import dataclass
 from typing import Any
 
-from hifihub.engine.sources.base import SourceError
+from hifihub.engine.sources.base import SourceError, WantedTrack  # noqa: F401 (reexport)
 
 NAME = "spotify"
 LABEL = "Spotify (metadatos)"
@@ -41,21 +40,6 @@ TOKEN_URL = "https://accounts.spotify.com/api/token"
 API_BASE = "https://api.spotify.com/v1"
 TIMEOUT = 25
 USER_AGENT = "HiFiHub/1.0 (+personal music library manager)"
-
-
-@dataclass(frozen=True)
-class WantedTrack:
-    """Una canción que el usuario quiere, todavía SIN fuente de audio asignada."""
-    title: str
-    artist: str | None = None
-    album: str | None = None
-    track_number: int | None = None
-    date: str | None = None
-    duration: float | None = None
-
-    @property
-    def query(self) -> str:
-        return " ".join(p for p in (self.artist, self.title) if p).strip()
 
 
 # --- URLs (puro) -------------------------------------------------------------

@@ -31,12 +31,14 @@ const LIB = {
   tok: 0,            // descarta renders viejos si llega uno más nuevo
 };
 
-const LIB_TABS = { albums: "Álbumes", artists: "Artistas", songs: "Canciones", playlists: "Playlists" };
+const LIB_TABS = { albums: "Álbumes", artists: "Artistas", songs: "Canciones", playlists: "Playlists",
+                   health: "Salud" };
 const LIB_PH = {
   albums: "Buscar álbumes o artistas",
   artists: "Buscar artistas",
   songs: "Buscar canciones, artistas o álbumes",
   playlists: "Buscar playlists",
+  health: "Filtrar el informe",
 };
 const LIB_SORTS = {
   albums: [["artist", "Artista"], ["title", "Título"], ["year", "Año"], ["added", "Recién añadido"],
@@ -346,6 +348,8 @@ async function renderLib(animate = true) {
     const pg = libPage(list, "canciones");
     LIB.ctx = { kind: "ids", ids: list.map((s) => s.id) };
     html = list.length ? trackTable(pg.items, "songs", pg.offset) + pg.pager : "";
+  } else if (t === "health") {
+    html = await healthHTML();   // salud.js: siempre devuelve contenido (también vacío)
   } else {
     const list = (await libData("playlists")).filter((p) => libMatch(p.name));
     const smart = (await libData("smart")).filter((p) => libMatch(p.name));   // smart.js
@@ -564,6 +568,9 @@ async function libAction(act, el) {
       else if (m.type === "artist") api.play_artist(m.name, false);
       else api.play_playlist(m.pid, 0);
       return;
+    case "session":   // escucha.js
+      return openSession(m.type === "smart" ? "smart" : m.type, m.type === "album" ? m.album
+        : m.type === "smart" ? m.sid : m.pid);
     case "shuffle":
       if (m.type === "artist") return api.play_artist(m.name, true);
       return api.play_ids(shuffled(m.tracks.map((x) => x.id)), 0);
@@ -790,6 +797,7 @@ async function renderDetail(animate = true, src = null, keepScroll = false) {
   }
   const acts = {
     album: `<button class="lb-btn pri" data-act="play"><i class="ph-bold ph-play"></i>Reproducir álbum</button>
+            <button class="lb-btn" data-act="session" title="El disco entero a pantalla completa, con letras y créditos"><i class="ph-bold ph-vinyl-record"></i>Sesión de escucha</button>
             <button class="lb-btn" data-act="shuffle"><i class="ph-bold ph-shuffle"></i>Aleatorio</button>
             <button class="lb-btn" data-act="addpl"><i class="ph-bold ph-plus"></i>Añadir a playlist</button>
             <button class="lb-btn ico" data-act="more" title="Más opciones" aria-label="Más opciones"><i class="ph-bold ph-dots-three"></i></button>`,
@@ -797,11 +805,13 @@ async function renderDetail(animate = true, src = null, keepScroll = false) {
              <button class="lb-btn" data-act="shuffle"><i class="ph-bold ph-shuffle"></i>Aleatorio</button>
              <button class="lb-btn" data-act="addpl"><i class="ph-bold ph-plus"></i>Añadir a playlist</button>`,
     playlist: `<button class="lb-btn pri" data-act="play"${m.tracks.length ? "" : " disabled"}><i class="ph-bold ph-play"></i>Reproducir</button>
+               <button class="lb-btn" data-act="session"${m.tracks.length ? "" : " disabled"} title="La playlist entera a pantalla completa, con letras y créditos"><i class="ph-bold ph-vinyl-record"></i>Sesión de escucha</button>
                <button class="lb-btn" data-act="shuffle"${m.tracks.length ? "" : " disabled"}><i class="ph-bold ph-shuffle"></i>Aleatorio</button>
                <button class="lb-btn" data-act="export"><i class="ph-bold ph-export"></i>Exportar</button>
                <button class="lb-btn ico" data-act="more" title="Más opciones" aria-label="Más opciones"><i class="ph-bold ph-dots-three"></i></button>`,
     // smart-* los atiende smart.js; shuffle y addpl son los genéricos (usan m.tracks).
     smart: `<button class="lb-btn pri" data-act="smart-play"${m.tracks.length ? "" : " disabled"}><i class="ph-bold ph-play"></i>Reproducir</button>
+            <button class="lb-btn" data-act="session"${m.tracks.length ? "" : " disabled"} title="La playlist entera a pantalla completa, con letras y créditos"><i class="ph-bold ph-vinyl-record"></i>Sesión de escucha</button>
             <button class="lb-btn" data-act="shuffle"${m.tracks.length ? "" : " disabled"}><i class="ph-bold ph-shuffle"></i>Aleatorio</button>
             <button class="lb-btn" data-act="addpl"${m.tracks.length ? "" : " disabled"}><i class="ph-bold ph-plus"></i>Añadir a playlist</button>
             <button class="lb-btn" data-act="smart-edit"><i class="ph-bold ph-sliders-horizontal"></i>Editar reglas</button>

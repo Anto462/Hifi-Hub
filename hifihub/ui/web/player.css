@@ -209,15 +209,13 @@
   font: 700 16px/1 var(--font-rodin); letter-spacing: 0.03em; text-transform: uppercase; color: var(--text-primary); }
 .np-sig p { margin: 0; overflow-wrap: anywhere; }
 .np-sig b { color: var(--text-primary); font-weight: 500; }
-.np-sig .k-lossless b { color: var(--support-success); }
-.np-sig .k-adjust b { color: var(--voltage-30); }
-.np-sig .k-dsp, .np-sig .k-dsp b { color: var(--support-warning); }
-.np-sig .k-resample, .np-sig .k-resample b { color: var(--support-warning); }
-.np-sig .k-resample::before { content: "⚠ "; }
+/* Todo en blancos y grises: la etapa en blanco, el detalle en gris. Lo que
+   altera la señal (DSP, remuestreo) se marca con un signo, no con color. */
+.np-sig .k-resample::before { content: "⚠ "; color: var(--text-primary); }
 .np-pill { font: 700 11px/1.5 var(--font-rodin); letter-spacing: 0.06em; text-transform: uppercase;
   border: 1px solid currentColor; border-radius: var(--radius-pill); padding: 1px 8px; }
-.np-pill.ok { color: var(--support-success); }
-.np-pill.warn { color: var(--support-warning); }
+.np-pill.ok { color: var(--ink-100); background: var(--text-primary); border-color: var(--text-primary); }
+.np-pill.warn { color: var(--text-secondary); }
 
 /* ---------- Pestañas ---------- */
 .np-tabs { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; }
@@ -273,6 +271,31 @@
   transform: skewX(-12deg); pointer-events: none; }
 .np-qitem.drop-before::after { top: -4px; }
 .np-qitem.drop-after::after { bottom: -4px; }
+
+/* ---------- Temporizador para dormir (botón de la fila del volumen) ---------- */
+.np-vol-row { grid-template-columns: auto minmax(0, 1fr) auto auto; }
+.np-sleep-btn { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 8px;
+  border: 1px solid var(--glass-border-strong); border-radius: 4px; background: transparent;
+  color: var(--text-tertiary); font: 500 12px/1 var(--font-mono); cursor: pointer;
+  transition: color var(--dur-fast), border-color var(--dur-fast); }
+.np-sleep-btn i { font-size: 15px; }
+.np-sleep-btn:hover { color: var(--text-primary); border-color: var(--text-primary); }
+.np-sleep-btn.on { color: var(--voltage-cyan); border-color: var(--voltage-cyan); }
+#sleep-status:empty { display: none; }
+#sleepmenu .plmenu-item.on { color: var(--text-primary); background: var(--glass-light-bg); }
+/* Auriculares: el selector cede espacio y el botón no se sale de la caja. */
+.hp-row select { flex: 1; min-width: 0; text-overflow: ellipsis; }
+.hp-row button { flex: none; }
+
+/* ---------- Letras: desfase e importar .lrc ---------- */
+/* La barra queda fija arriba mientras las líneas se desplazan bajo ella. */
+.lyr-tools { position: sticky; top: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: center;
+  gap: 8px; padding: 0 0 10px; margin-bottom: 6px; background: var(--ink-90);
+  border-bottom: 1px solid var(--glass-light-border, rgba(255,255,255,.08)); }
+.lyr-tools button { padding: 4px 10px; font-size: 12px; }
+.lyr-tools .lyr-off { font-family: var(--font-mono, monospace); font-size: 12px; color: var(--text-secondary);
+  min-width: 92px; text-align: center; }
+.lyr-tools .lyr-import { margin-left: auto; }
 
 /* ---------- Ventanas estrechas ---------- */
 @media (max-width: 520px) {

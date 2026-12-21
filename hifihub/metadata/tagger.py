@@ -3,7 +3,8 @@
 Cada formato guarda los tags de forma distinta:
 - Vorbis comments  -> Opus, FLAC, OGG
 - MP4 atoms        -> M4A, ALAC, AAC
-- ID3v2.4          -> MP3
+- ID3v2.4          -> MP3, y dentro del contenedor en AIFF, WAV, DSF y DFF
+- APEv2            -> WavPack, Monkey's Audio (APE), TAK
 
 `write_tags` y `embed_cover` reciben datos neutrales y los traducen al esquema
 correcto. Así el resto del código (enrich.py) no sabe de formatos.
@@ -26,6 +27,12 @@ from mutagen.oggvorbis import OggVorbis
 VORBIS_EXTS = {".flac", ".opus", ".ogg", ".oga"}
 MP4_EXTS = {".m4a", ".mp4", ".alac", ".aac", ".m4b"}
 MP3_EXTS = {".mp3"}
+# Contenedores que guardan un bloque ID3 dentro (mutagen lo expone en .tags).
+ID3_CONTAINER_EXTS = {".aiff", ".aif", ".aifc", ".wav", ".dsf", ".dff"}
+# Formatos lossless con tags APEv2 (claves sin distinguir mayúsculas).
+APE_EXTS = {".wv", ".ape", ".tak"}
+# Clave estándar de la portada en APEv2: «nombre\0bytes».
+_APE_COVER = "Cover Art (Front)"
 
 
 @dataclass
@@ -59,6 +66,12 @@ def write_tags(path: Path | str, tags: TrackTags) -> None:
         _write_mp4(path, tags)
     elif ext in MP3_EXTS:
         _write_id3(path, tags)
+    elif ext in ID3_CONTAINER_EXTS:
+        audio = _load_container_id3(path)
+        _set_id3_frames(audio.tags, tags)
+        audio.save()
+    elif ext in APE_EXTS:
+        _write_ape(path, tags)
     else:
         raise TaggerError(f"Formato no soportado para tagging: {ext}")
 
@@ -86,6 +99,17 @@ def embed_cover(path: Path | str, jpeg: bytes) -> None:
         audio.delall("APIC")
         audio.add(APIC(encoding=3, mime="image/jpeg", type=3, desc="Cover", data=jpeg))
         audio.save()
+    elif ext in ID3_CONTAINER_EXTS:
+        audio = _load_container_id3(path)
+        audio.tags.delall("APIC")
+        audio.tags.add(APIC(encoding=3, mime="image/jpeg", type=3, desc="Cover", data=jpeg))
+        audio.save()
+    elif ext in APE_EXTS:
+        from mutagen.apev2 import BINARY, APEValue
+
+        audio = _load_ape(path)
+        audio.tags[_APE_COVER] = APEValue(b"cover.jpg\x00" + jpeg, BINARY)
+        audio.save()
     else:
         raise TaggerError(f"Formato no soportado para portada: {ext}")
 
@@ -110,6 +134,13 @@ def read_common_tags(path: Path | str) -> TrackTags:
         return _read_mp4(path)
     if ext in MP3_EXTS:
         return _read_id3(path)
+    if ext in ID3_CONTAINER_EXTS:
+        from mutagen import File as MutagenFile
+
+        audio = MutagenFile(str(path))
+        return _id3_to_tags(audio.tags) if audio is not None and audio.tags else TrackTags()
+    if ext in APE_EXTS:
+        return _read_ape(path)
     return _read_vorbis(path)  # FLAC/Opus/OGG y por defecto
 
 
@@ -181,6 +212,11 @@ def _read_id3(path) -> TrackTags:
         audio = ID3(str(path))
     except ID3NoHeaderError:
         return TrackTags()
+    return _id3_to_tags(audio)
+
+
+def _id3_to_tags(audio) -> TrackTags:
+    """Traduce un bloque ID3 a TrackTags."""
     num, total = _split_track(audio.get("TRCK").text[0] if audio.get("TRCK") else None)
     return TrackTags(
         title=_first(audio.get("TIT2").text if audio.get("TIT2") else None),
@@ -198,6 +234,25 @@ def _read_id3(path) -> TrackTags:
 def _read_id3_lyrics(audio) -> str | None:
     frames = audio.getall("USLT")
     return frames[0].text if frames else None
+
+
+def _read_ape(path) -> TrackTags:
+    from mutagen import File as MutagenFile
+
+    audio = MutagenFile(str(path))
+    tags = audio.tags if audio is not None and audio.tags is not None else {}
+    num, total = _split_track(tags.get("Track"))
+    return TrackTags(
+        title=_first(tags.get("Title")),
+        artist=_first(tags.get("Artist")),
+        album=_first(tags.get("Album")),
+        album_artist=_first(tags.get("Album Artist")),
+        genre=_first(tags.get("Genre")),
+        date=_first(tags.get("Year")),
+        track_number=num,
+        total_tracks=total,
+        lyrics=_first(tags.get("Lyrics")),
+    )
 
 
 def extract_cover(path: Path | str) -> bytes | None:
@@ -220,10 +275,15 @@ def extract_cover(path: Path | str) -> bytes | None:
         covr = (audio.tags or {}).get("covr")
         if covr:
             return bytes(covr[0])
-    if ext in MP3_EXTS and audio.tags:
+    if (ext in MP3_EXTS or ext in ID3_CONTAINER_EXTS) and audio.tags:
         apics = audio.tags.getall("APIC")
         if apics:
             return apics[0].data
+    if ext in APE_EXTS and audio.tags:
+        cover = audio.tags.get(_APE_COVER)
+        if cover is not None:
+            raw = bytes(cover.value)
+            return raw.split(b"\x00", 1)[1] if b"\x00" in raw else raw
     return None
 
 
@@ -290,8 +350,29 @@ def _load_id3(path: Path) -> ID3:
         return ID3(str(path))
 
 
+def _load_container_id3(path: Path):
+    """AIFF/WAV/DSF/DFF: el objeto mutagen con su bloque ID3 (creado si falta)."""
+    from mutagen import File as MutagenFile
+
+    try:
+        audio = MutagenFile(str(path))
+    except Exception as e:  # noqa: BLE001 — archivo corrupto: mismo error que el resto
+        raise TaggerError(f"No se pudo abrir para tagging: {path.name} ({e})") from e
+    if audio is None:
+        raise TaggerError(f"No se pudo abrir para tagging: {path.name}")
+    if audio.tags is None:
+        audio.add_tags()
+    return audio
+
+
 def _write_id3(path: Path, t: TrackTags) -> None:
     audio = _load_id3(path)
+    _set_id3_frames(audio, t)
+    audio.save()
+
+
+def _set_id3_frames(audio, t: TrackTags) -> None:
+    """Escribe los frames ID3 (igual en MP3 y en los contenedores con ID3)."""
     if t.title:
         audio.setall("TIT2", [TIT2(encoding=3, text=[t.title])])
     if t.artist:
@@ -309,6 +390,42 @@ def _write_id3(path: Path, t: TrackTags) -> None:
         audio.setall("TRCK", [TRCK(encoding=3, text=[trck])])
     if t.lyrics:
         audio.setall("USLT", [USLT(encoding=3, lang="spa", desc="", text=t.lyrics)])
+
+
+# --- APEv2 (WavPack/APE/TAK) -------------------------------------------------
+
+def _load_ape(path: Path):
+    from mutagen import File as MutagenFile
+
+    try:
+        audio = MutagenFile(str(path))
+    except Exception as e:  # noqa: BLE001
+        raise TaggerError(f"No se pudo abrir para tagging: {path.name} ({e})") from e
+    if audio is None:
+        raise TaggerError(f"No se pudo abrir para tagging: {path.name}")
+    if audio.tags is None:
+        audio.add_tags()
+    return audio
+
+
+def _write_ape(path: Path, t: TrackTags) -> None:
+    audio = _load_ape(path)
+
+    def setk(key: str, value) -> None:
+        if value is not None and value != "":
+            audio.tags[key] = str(value)
+
+    setk("Title", t.title)
+    setk("Artist", t.artist)
+    setk("Album", t.album)
+    setk("Album Artist", t.album_artist)
+    setk("Year", t.date)
+    setk("Genre", t.genre)
+    setk("Lyrics", t.lyrics)
+    if t.track_number is not None:
+        setk("Track", f"{t.track_number}/{t.total_tracks}" if t.total_tracks else t.track_number)
+    setk("MUSICBRAINZ_TRACKID", t.musicbrainz_recordingid)
+    setk("MUSICBRAINZ_ALBUMID", t.musicbrainz_albumid)
     audio.save()
 
 

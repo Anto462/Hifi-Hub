@@ -65,6 +65,19 @@ Incluye los perfiles de `herramientas/presets/`.
 | **Licencia** | **BSD 2-Clause** |
 | **Web / Fuentes** | https://github.com/complexlogic/rsgain |
 
+### cyanrip (`cyanrip.exe`)
+
+Ripeo de CD de audio a FLAC con cd-paranoia (libcdio) y verificación AccurateRip
+v1/v2 y CRC de EAC. Ejecutable estático (solo usa DLL de Windows); HiFi Hub lo
+llama como programa aparte y no lo modifica.
+
+| | |
+|---|---|
+| **Versión** | `0.9.3.1` (`cyanrip-win64.exe` de la release oficial) |
+| **SHA-256** | `ea9075cad63ccecedfacefb8481c13b40d3ffb124a5c8c1bad7b408660a1c08d` |
+| **Licencia** | **LGPL v2.1** (incluye libcdio-paranoia, FFmpeg y libmusicbrainz) |
+| **Web / Fuentes** | https://github.com/cyanreg/cyanrip |
+
 ### Chromaprint (`fpcalc.exe`)
 
 Huella acústica para identificar pistas mal etiquetadas (vía AcoustID).

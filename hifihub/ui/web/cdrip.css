@@ -1,0 +1,124 @@
+/* ============================================================================
+   IMPORTAR › RIPEAR UN CD (cdrip.js)
+   Tanatos con la gramática de P3R: etiquetas blancas en bisel, cifras enormes en
+   cursiva y filas que se inclinan; el veredicto de AccurateRip como etiqueta.
+   ============================================================================ */
+
+.cd-title { margin-top: var(--space-08); }
+.cd { display: grid; gap: 14px; margin-top: 10px; }
+
+/* ---------- Unidad ---------- */
+.cd-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.cd-bar select { flex: 1; min-width: 0; max-width: 520px; text-overflow: ellipsis; }
+
+/* ---------- Disco leído ---------- */
+.cd-disc { display: grid; gap: 14px; padding: 16px; background: var(--glass-dark-bg);
+  border: 1px solid var(--glass-border); }
+.cd-head { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 24px; }
+.cd-kick { justify-self: start; display: inline-block; padding: 2px 16px 2px 10px; font-family: var(--font-display);
+  font-size: 15px; letter-spacing: .14em; text-transform: uppercase; color: var(--voltage-ink); background: var(--white);
+  clip-path: polygon(0 0, 100% 0, 92% 100%, 0 100%); align-self: center; }
+.cd-big { display: grid; }
+.cd-big b, .cd-res-big b { font-family: var(--font-display); font-weight: 400; font-style: italic; font-size: 40px;
+  line-height: 1; color: var(--white); }
+.cd-big small, .cd-res-big small { font-family: var(--font-mono); font-size: 11px; letter-spacing: .12em;
+  text-transform: uppercase; color: var(--voltage-30); }
+.cd-id { margin-left: auto; font-family: var(--font-mono); font-size: 11px; color: var(--text-tertiary); }
+
+/* Offset de la unidad: calibrada (blanco), sin calibrar (aviso) o calibrándose. */
+.cd-off { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 12px;
+  border-left: 3px solid var(--text-secondary); background: rgba(255,255,255,.04); }
+.cd-off > i { font-size: 18px; color: var(--text-secondary); }
+.cd-off > span { flex: 1; min-width: 220px; display: grid; gap: 2px; }
+.cd-off small { color: var(--text-secondary); font-size: 12px; }
+.cd-off.ok { border-left-color: var(--voltage-cyan); }
+.cd-off.ok > i { color: var(--voltage-cyan); }
+.cd-off.warn { border-left-color: var(--support-warning); }
+.cd-off.warn > i { color: var(--support-warning); }
+.cd-off.busy > i { animation: cd-spin 1.4s linear infinite; }
+.cd-off.net { border-left-color: var(--text-secondary); }
+.cd-off input { width: 90px; }
+@keyframes cd-spin { to { transform: rotate(360deg); } }
+.cd-link { background: none; border: 0; padding: 0; color: var(--voltage-30); cursor: pointer; font-size: 13px;
+  text-decoration: underline; text-underline-offset: 3px; }
+.cd-link:hover { color: var(--voltage-cyan); }
+
+/* Ediciones de MusicBrainz: tarjetas elegibles, la elegida en blanco. */
+.cd-h { margin: 4px 0 0; font-family: var(--font-display); font-weight: 400; font-size: 17px; letter-spacing: .12em;
+  text-transform: uppercase; color: var(--white); }
+.cd-h small { font-family: var(--font-sans); font-size: 12px; letter-spacing: 0; text-transform: none; color: var(--text-secondary); }
+.cd-eds { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px; }
+/* Las etiquetas de formulario van en mayúsculas en Tanatos: estas tarjetas no. */
+.cd-ed { position: relative; display: grid; grid-template-columns: 56px minmax(0, 1fr); align-items: center; gap: 12px;
+  text-transform: none; letter-spacing: normal; font: 400 13px/1.35 var(--font-sans);
+  padding: 8px; border: 1px solid var(--glass-border); background: var(--glass-dark-strong); cursor: pointer;
+  transition: border-color var(--dur-fast), background var(--dur-fast); }
+.cd-ed input { position: absolute; opacity: 0; pointer-events: none; }
+.cd-ed img, .cd-ed-ph { width: 56px; height: 56px; object-fit: cover; background: var(--voltage-ink);
+  display: grid; place-items: center; color: var(--text-secondary); font-size: 22px; }
+.cd-ed-t { min-width: 0; display: grid; gap: 1px; font-size: 13px; color: var(--text-secondary); }
+.cd-ed-t b { color: var(--text-primary); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cd-ed-t small { font-family: var(--font-mono); font-size: 11px; color: var(--text-tertiary); overflow-wrap: anywhere; }
+.cd-ed:hover { border-color: var(--glass-border-volt); }
+.cd-ed-wait { cursor: default; border-style: dashed; }
+.cd-ed-wait i { animation: cd-spin 1.4s linear infinite; }
+.cd-ed.on { border-color: var(--white); background: var(--glass-tint-volt); box-shadow: inset 4px 0 0 var(--voltage-cyan); }
+.cd-manual { display: flex; flex-wrap: wrap; gap: 10px; }
+.cd-manual input { flex: 1; min-width: 200px; }
+.cd-go { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; }
+.cd-go .primary { margin-left: auto; }
+
+/* ---------- Pistas (y su progreso / veredicto) ---------- */
+.cd-tracks { display: grid; }
+.cd-tr { display: grid; grid-template-columns: 40px minmax(0, 1fr) auto auto; align-items: center; gap: 12px;
+  padding: 6px 10px; border-bottom: 1px solid rgba(255,255,255,.06); }
+.cd-tr.now { background: var(--glass-tint-volt); transform: skewX(-4deg); }
+.cd-no { font-family: var(--font-display); font-style: italic; font-size: 20px; color: var(--voltage-30); }
+.cd-tt { display: grid; font-size: 13px; color: var(--text-primary); }
+.cd-tt small { font-family: var(--font-mono); font-size: 11px; color: var(--text-tertiary); }
+.cd-time { font-family: var(--font-mono); font-size: 12px; color: var(--text-secondary); min-width: 5ch; text-align: right; }
+.cd-tr > .cd-time:only-of-type { grid-column: 4; }
+.cd-pbar { display: block; width: 160px; height: 6px; background: rgba(0,17,65,.7); border: 1px solid var(--glass-border);
+  transform: skewX(var(--skew-slash)); overflow: hidden; }
+.cd-pbar i { display: block; height: 100%; background: linear-gradient(90deg, var(--voltage-cyan), var(--white)); }
+.cd-pbar.big { width: 100%; height: 12px; }
+.cd-v { grid-column: 3 / 5; justify-self: end; padding: 2px 12px 2px 8px; font-family: var(--font-display); font-size: 13px;
+  letter-spacing: .1em; clip-path: polygon(0 0, 100% 0, 92% 100%, 0 100%); }
+.cd-v.ok { color: var(--voltage-ink); background: var(--voltage-cyan); }
+.cd-v.warn { color: var(--voltage-ink); background: var(--support-warning); }
+.cd-v.bad { color: var(--white); background: var(--crimson-60); }
+.cd-v.muted { color: var(--text-primary); background: rgba(255,255,255,.12); }
+
+/* ---------- En curso y resultado ---------- */
+.cd-live, .cd-result { display: grid; gap: 12px; padding: 18px; position: relative; overflow: hidden;
+  background: linear-gradient(115deg, var(--voltage-70) 0 38%, var(--voltage-deep) 38% 100%);
+  border: 1px solid var(--glass-border-volt); }
+.cd-result.bad { background: linear-gradient(115deg, var(--crimson-70) 0 30%, #1a0306 30% 100%);
+  border-color: rgba(255,26,46,.5); }
+.cd-res-big { display: grid; gap: 4px; }
+.cd-res-big b { font-size: 64px; }
+.cd-res-big b i { font-size: 30px; color: var(--voltage-cyan); }
+.cd-res-row { display: flex; flex-wrap: wrap; gap: 6px 22px; font-size: 13px; color: var(--text-secondary); }
+.cd-res-row b { color: var(--white); font-family: var(--font-mono); }
+.cd-live .actions, .cd-result .actions { margin: 0; }
+
+@media (max-width: 640px) {
+  .cd-pbar { width: 90px; }
+  .cd-res-big b { font-size: 46px; }
+  .cd-id { margin-left: 0; }
+}
+
+/* ---------- Títulos a mano (sin conexión o sin edición) ---------- */
+.cd-tt-in { width: 100%; max-width: 520px; padding: 4px 8px; font-size: 13px; }
+
+/* ---------- Pendientes de completar ---------- */
+.cd-pend { display: grid; gap: 8px; margin-top: 6px; }
+.cd-pend-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; padding: 10px 12px;
+  border: 1px solid var(--glass-border); background: var(--glass-dark-bg); }
+.cd-pend-row .cd-ed-t { flex: 1; min-width: 200px; }
+.cd-badges { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.cd-badges i { font-style: normal; font-family: var(--font-display); font-size: 11px; letter-spacing: .1em;
+  padding: 1px 10px 1px 6px; color: var(--text-primary); background: rgba(255,255,255,.1);
+  clip-path: polygon(0 0, 100% 0, 90% 100%, 0 100%); }
+.cd-pend-note i { vertical-align: -2px; }
+.cd-head .cd-ed-t { font-size: 14px; }

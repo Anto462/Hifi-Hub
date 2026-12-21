@@ -1,6 +1,6 @@
 """HiFi Hub — Gestor y reproductor de bibliotecas musicales Hifi."""
 
-__version__ = "1.1.0"
+__version__ = "1.1.2"
 
 # Si el usuario actualizó yt-dlp desde la app, la copia
 # nueva vive en CONFIG_DIR/overrides/ y debe tener precedencia sobre la del
@@ -18,3 +18,17 @@ def _bootstrap_overrides() -> None:
 
 
 _bootstrap_overrides()
+
+
+# numpy (espectro, BPM, estudio) trae OpenBLAS, que reserva búferes por hilo al
+# importarse. Medido en un equipo de 12 hilos: +380 MB de memoria comprometida al
+# hacer `import numpy`, frente a +10 MB con un solo hilo. La app solo usa FFT y
+# operaciones vectoriales (no álgebra matricial pesada), así que un hilo basta.
+# setdefault: si el usuario ya fijó la variable, se respeta.
+def _limit_blas_threads() -> None:
+    import os
+
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
+
+_limit_blas_threads()
